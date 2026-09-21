@@ -1,0 +1,198 @@
+// ─── db.js ── SQLite database layer for Void ───
+// *the sqlite file sits quiet on disk, holding every key like a lockbox under the floorboards*
+
+const Database = require('better-sqlite3');
+const path = require('path');
+const crypto = require('crypto');
+// Using native crypto for hashing — no bcryptjs dependency needed
+
+
+// Use persistent volume on Railway (/data), fallback to local dir for dev
+const DB_DIR = process.env.RAILWAY_ENVIRONMENT ? '/data' : __dirname;
+const DB_PATH = path.join(DB_DIR, 'void.db');
+const db = new Database(DB_PATH);
+
+// WAL mode for concurrent reads
+db.pragma('journal_mode = WAL');
+db.pragma('foreign_keys = ON');
+
+// ─── SCHEMA ───
+db.exec(`
+  CREATE TABLE IF NOT EXISTS users (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    username      TEXT    UNIQUE NOT NULL,
+    email         TEXT    UNIQUE NOT NULL,
+    password_hash TEXT    NOT NULL,
+    license_key   TEXT    UNIQUE NOT NULL,
+    hwid          TEXT    DEFAULT NULL,
+    hwid_resets   INTEGER DEFAULT 0,
+    plan          TEXT    DEFAULT 'none',       -- none | daily | weekly | monthly | lifetime
+    expires_at    TEXT    DEFAULT NULL,          -- ISO timestamp, NULL = lifetime or inactive
+    status        TEXT    DEFAULT 'active',      -- active | suspended | expired
+    created_at    TEXT    DEFAULT (datetime('now')),
+    updated_at    TEXT    DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS payments (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER REFERENCES users(id),
+    sellix_order  TEXT    UNIQUE,
+    amount        REAL,
+    currency      TEXT    DEFAULT 'USD',
+    plan          TEXT,
+    status        TEXT    DEFAULT 'completed',
+    created_at    TEXT    DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS auth_logs (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER REFERENCES users(id),
+    ip            TEXT,
+    hwid          TEXT,
+    action        TEXT,    -- login | hwid_bind | hwid_reset | launch
+    success       INTEGER DEFAULT 1,
+    created_at    TEXT    DEFAULT (datetime('now'))
+  );
+`);
+
+// ─── PREPARED STATEMENTS ───
+
+const stmts = {
+  createUser: db.prepare(`
+    INSERT INTO users (username, email, password_hash, license_key, plan, expires_at)
+    VALUES (@username, @email, @password_hash, @license_key, @plan, @expires_at)
+  `),
+
+  findByUsername: db.prepare(`SELECT * FROM users WHERE username = ?`),
+  findByEmail: db.prepare(`SELECT * FROM users WHERE email = ?`),
+  findByKey: db.prepare(`SELECT * FROM users WHERE license_key = ?`),
+  findById: db.prepare(`SELECT * FROM users WHERE id = ?`),
+
+  bindHwid: db.prepare(`
+    UPDATE users SET hwid = ?, updated_at = datetime('now') WHERE id = ?
+  `),
+
+  resetHwid: db.prepare(`
+    UPDATE users SET hwid = NULL, hwid_resets = hwid_resets + 1, updated_at = datetime('now') WHERE id = ?
+  `),
+
+  updatePlan: db.prepare(`
+    UPDATE users SET plan = ?, expires_at = ?, status = 'active', updated_at = datetime('now') WHERE id = ?
+  `),
+
+  suspendUser: db.prepare(`
+    UPDATE users SET status = 'suspended', updated_at = datetime('now') WHERE id = ?
+  `),
+
+  activateUser: db.prepare(`
+    UPDATE users SET status = 'active', updated_at = datetime('now') WHERE id = ?
+  `),
+
+  logAuth: db.prepare(`
+    INSERT INTO auth_logs (user_id, ip, hwid, action, success) VALUES (?, ?, ?, ?, ?)
+  `),
+
+  createPayment: db.prepare(`
+    INSERT INTO payments (user_id, sellix_order, amount, currency, plan)
+    VALUES (@user_id, @sellix_order, @amount, @currency, @plan)
+  `),
+
+  allUsers: db.prepare(`SELECT id, username, email, license_key, hwid, plan, expires_at, status, created_at FROM users ORDER BY id DESC`),
+
+  countUsers: db.prepare(`SELECT COUNT(*) as count FROM users`),
+
+  deleteUser: db.prepare(`DELETE FROM users WHERE id = ?`),
+  deleteUserLogs: db.prepare(`DELETE FROM auth_logs WHERE user_id = ?`),
+  deleteUserPayments: db.prepare(`DELETE FROM payments WHERE user_id = ?`),
+
+  expiredUsers: db.prepare(`
+    SELECT * FROM users WHERE expires_at IS NOT NULL AND expires_at < datetime('now') AND status = 'active'
+  `),
+};
+
+// ─── HELPERS ───
+
+function generateKey() {
+  // VOID-XXXX-XXXX-XXXX-XXXX — hex blocks
+  const block = () => crypto.randomBytes(2).toString('hex').toUpperCase();
+  return `VOID-${block()}-${block()}-${block()}-${block()}`;
+}
+
+function calcExpiry(plan) {
+  const now = new Date();
+  switch (plan) {
+    case 'daily':    now.setDate(now.getDate() + 1); break;
+    case 'weekly':   now.setDate(now.getDate() + 7); break;
+    case 'monthly':  now.setMonth(now.getMonth() + 1); break;
+    case 'lifetime': return null; // never expires
+    default:         return null;
+  }
+  return now.toISOString();
+}
+
+function daysLeft(expiresAt) {
+  if (!expiresAt) return Infinity; // lifetime
+  const diff = new Date(expiresAt) - new Date();
+  return Math.max(0, Math.ceil(diff / (1000 * 60 * 60 * 24)));
+}
+
+// ─── PUBLIC API ───
+
+function createUser({ username, email, password, plan }) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const password_hash = salt + ':' + crypto.scryptSync(password, salt, 64).toString('hex');
+  const license_key = generateKey();
+  const expires_at = calcExpiry(plan);
+
+  const result = stmts.createUser.run({ username, email, password_hash, license_key, plan, expires_at });
+  return { id: result.lastInsertRowid, username, email, license_key, plan, expires_at };
+}
+
+function authenticate(username, password) {
+  const user = stmts.findByUsername.get(username);
+  if (!user) return null;
+  const [salt, hash] = user.password_hash.split(':');
+  const computed = crypto.scryptSync(password, salt, 64).toString('hex');
+  if (hash !== computed) return null;
+  return user;
+}
+
+function bindHwid(userId, hwid) {
+  const user = stmts.findById.get(userId);
+  if (!user) return { error: 'User not found' };
+  if (user.hwid && user.hwid !== hwid) return { error: 'HWID already bound. Contact support for reset.' };
+  if (!user.hwid) stmts.bindHwid.run(hwid, userId);
+  return { ok: true };
+}
+
+function resetHwid(userId) {
+  const user = stmts.findById.get(userId);
+  if (!user) return { error: 'User not found' };
+  if (user.hwid_resets >= 2) return { error: 'Max HWID resets reached (2). Contact support.' };
+  stmts.resetHwid.run(userId);
+  return { ok: true, resetsLeft: 2 - (user.hwid_resets + 1) };
+}
+
+function renewSubscription(userId, plan) {
+  const expires_at = calcExpiry(plan);
+  stmts.updatePlan.run(plan, expires_at, userId);
+  return { ok: true, plan, expires_at };
+}
+
+function checkExpired() {
+  const expired = stmts.expiredUsers.all();
+  for (const u of expired) {
+    db.prepare(`UPDATE users SET status = 'expired', updated_at = datetime('now') WHERE id = ?`).run(u.id);
+  }
+  return expired.length;
+}
+
+function logAuth(userId, ip, hwid, action, success = true) {
+  stmts.logAuth.run(userId, ip, hwid, action, success ? 1 : 0);
+}
+
+module.exports = {
+  db, stmts, generateKey, calcExpiry, daysLeft,
+  createUser, authenticate, bindHwid, resetHwid,
+  renewSubscription, checkExpired, logAuth
+};
