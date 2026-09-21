@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Void — Dashboard</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  *, *::before, *::after { margin:0; padding:0; box-sizing:border-box; }
+  :root {
+    --bg: #020204;
+    --bg-card: #111113;
+    --border: #2a2a2e;
+    --text: #f0edd8;
+    --text-dim: #8a8770;
+    --accent: #f5c518;
+    --accent-bright: #ffd84d;
+    --green: #34d399;
+    --red: #f87171;
+  }
+  html { scroll-behavior: smooth; }
+  body {
+    font-family: 'Inter', sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* ─── LOGIN ─── */
+  .login-box, .dash-box {
+    width: 100%;
+    max-width: 480px;
+    padding: 40px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    margin: 20px;
+  }
+  .logo { font-size: 28px; font-weight: 800; letter-spacing: -1px; margin-bottom: 8px; }
+  .logo span { color: var(--accent); }
+  .subtitle { color: var(--text-dim); font-size: 14px; margin-bottom: 32px; }
+  .field { margin-bottom: 20px; }
+  .field label { display: block; font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: var(--text-dim); margin-bottom: 8px; }
+  .field input {
+    width: 100%;
+    padding: 12px 16px;
+    background: rgba(255,255,255,0.04);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    color: var(--text);
+    font-family: 'Inter', sans-serif;
+    font-size: 14px;
+    outline: none;
+    transition: border-color 0.2s;
+  }
+  .field input:focus { border-color: var(--accent); }
+  .btn {
+    width: 100%;
+    padding: 14px;
+    background: var(--accent);
+    color: #000;
+    font-weight: 700;
+    font-size: 14px;
+    border: none;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: all 0.2s;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+  }
+  .btn:hover { background: var(--accent-bright); transform: translateY(-1px); }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
+  .error-msg { color: var(--red); font-size: 13px; margin-top: 12px; text-align: center; display: none; }
+
+  /* ─── DASHBOARD ─── */
+  .dash-box { max-width: 560px; display: none; }
+  .dash-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 32px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  .dash-header .status {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .status-dot {
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 8px var(--green);
+  }
+  .status-dot.expired { background: var(--red); box-shadow: 0 0 8px var(--red); }
+
+  .dash-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+    margin-bottom: 24px;
+  }
+  .dash-item {
+    background: rgba(255,255,255,0.03);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px;
+  }
+  .dash-item .label {
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 1.5px;
+    color: var(--text-dim);
+    margin-bottom: 8px;
+  }
+  .dash-item .value {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 14px;
+    font-weight: 600;
+    word-break: break-all;
+  }
+  .dash-item .value.green { color: var(--green); }
+  .dash-item .value.accent { color: var(--accent); }
+
+  .key-row {
+    grid-column: 1 / -1;
+  }
+  .key-row .value {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .copy-key {
+    background: var(--accent);
+    color: #000;
+    border: none;
+    padding: 4px 12px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 700;
+    cursor: pointer;
+    letter-spacing: 0.5px;
+    transition: all 0.2s;
+  }
+  .copy-key:hover { background: var(--accent-bright); }
+  .copy-key.copied { background: var(--green); }
+
+  .hwid-reset-btn {
+    width: 100%;
+    padding: 10px;
+    background: transparent;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    color: var(--text-dim);
+    font-size: 12px;
+    cursor: pointer;
+    transition: all 0.2s;
+    margin-bottom: 12px;
+  }
+  .hwid-reset-btn:hover { border-color: var(--accent); color: var(--accent); }
+
+  .logout-btn {
+    width: 100%;
+    padding: 10px;
+    background: transparent;
+    border: 1px solid rgba(248,113,113,0.3);
+    border-radius: 8px;
+    color: var(--red);
+    font-size: 12px;
+    cursor: pointer;
+    transition: all 0.2s;
+  }
+  .logout-btn:hover { background: rgba(248,113,113,0.1); }
+
+  @media (max-width: 500px) {
+    .dash-grid { grid-template-columns: 1fr; }
+    .login-box, .dash-box { padding: 24px; margin: 12px; }
+  }
+</style>
+</head>
+<body>
+
+<!-- LOGIN -->
+<div class="login-box" id="loginBox">
+  <div class="logo">VOID <span>Panel</span></div>
+  <div class="subtitle">Login to your dashboard</div>
+  <div class="field">
+    <label>Username</label>
+    <input type="text" id="loginUser" placeholder="Enter username" autocomplete="username">
+  </div>
+  <div class="field">
+    <label>Password</label>
+    <input type="password" id="loginPass" placeholder="Enter password" autocomplete="current-password">
+  </div>
+  <button class="btn" id="loginBtn" onclick="doLogin()">Login</button>
+  <div class="error-msg" id="loginError"></div>
+</div>
+
+<!-- DASHBOARD -->
+<div class="dash-box" id="dashBox">
+  <div class="dash-header">
+    <div class="logo">VOID <span>Panel</span></div>
+    <div class="status">
+      <div class="status-dot" id="statusDot"></div>
+      <span id="statusText">ACTIVE</span>
+    </div>
+  </div>
+
+  <div class="dash-grid">
+    <div class="dash-item">
+      <div class="label">Username</div>
+      <div class="value" id="dUser">—</div>
+    </div>
+    <div class="dash-item">
+      <div class="label">Subscription</div>
+      <div class="value accent" id="dPlan">—</div>
+    </div>
+    <div class="dash-item key-row">
+      <div class="label">License Key</div>
+      <div class="value">
+        <span id="dKey">—</span>
+        <button class="copy-key" onclick="copyKey(this)">COPY</button>
+      </div>
+    </div>
+    <div class="dash-item">
+      <div class="label">HWID Status</div>
+      <div class="value green" id="dHwid">—</div>
+    </div>
+    <div class="dash-item">
+      <div class="label">Expires</div>
+      <div class="value" id="dExpiry">—</div>
+    </div>
+  </div>
+
+  <button class="hwid-reset-btn" onclick="doHwidReset()">Reset HWID</button>
+  <button class="logout-btn" onclick="doLogout()">Logout</button>
+  <div class="error-msg" id="dashError"></div>
+</div>
+
+<script>
+// ─── CONFIG ───
+// Change this to your deployed backend URL
+const API = 'https://void-backend-production-ec7c.up.railway.app';
+
+let token = localStorage.getItem('void_token');
+
+// Auto-login if token exists
+if (token) loadDashboard();
+
+async function doLogin() {
+  const username = document.getElementById('loginUser').value.trim();
+  const password = document.getElementById('loginPass').value;
+  const errEl = document.getElementById('loginError');
+  const btn = document.getElementById('loginBtn');
+
+  if (!username || !password) { showErr(errEl, 'Fill in all fields'); return; }
+
+  btn.disabled = true;
+  btn.textContent = 'LOGGING IN...';
+
+  try {
+    const res = await fetch(`${API}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password })
+    });
+    const data = await res.json();
+
+    if (!res.ok) { showErr(errEl, data.error || 'Login failed'); btn.disabled = false; btn.textContent = 'LOGIN'; return; }
+
+    token = data.token;
+    localStorage.setItem('void_token', token);
+    renderDash(data.user);
+  } catch (e) {
+    showErr(errEl, 'Connection failed — server might be offline');
+    btn.disabled = false;
+    btn.textContent = 'LOGIN';
+  }
+}
+
+async function loadDashboard() {
+  try {
+    const res = await fetch(`${API}/api/me`, {
+      headers: { 'Authorization': `Bearer ${token}` }
+    });
+    if (!res.ok) { doLogout(); return; }
+    const data = await res.json();
+    renderDash(data);
+  } catch {
+    doLogout();
+  }
+}
+
+function renderDash(user) {
+  document.getElementById('loginBox').style.display = 'none';
+  document.getElementById('dashBox').style.display = 'block';
+
+  document.getElementById('dUser').textContent = user.username;
+
+  const planLabel = user.plan.charAt(0).toUpperCase() + user.plan.slice(1);
+  const daysLeft = user.days_left === Infinity ? '' : ` — ${user.days_left} days left`;
+  document.getElementById('dPlan').textContent = planLabel + daysLeft;
+
+  document.getElementById('dKey').textContent = user.license_key;
+  document.getElementById('dHwid').textContent = user.hwid_bound ? `Bound (${user.hwid})` : 'Not bound yet';
+  document.getElementById('dExpiry').textContent = user.expires_at
+    ? new Date(user.expires_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })
+    : 'Never (Lifetime)';
+
+  const dot = document.getElementById('statusDot');
+  const txt = document.getElementById('statusText');
+  if (user.status === 'active') {
+    dot.className = 'status-dot';
+    txt.textContent = 'ACTIVE';
+    txt.style.color = 'var(--green)';
+  } else {
+    dot.className = 'status-dot expired';
+    txt.textContent = user.status.toUpperCase();
+    txt.style.color = 'var(--red)';
+  }
+}
+
+function copyKey(btn) {
+  const key = document.getElementById('dKey').textContent;
+  navigator.clipboard.writeText(key);
+  btn.textContent = 'COPIED!';
+  btn.classList.add('copied');
+  setTimeout(() => { btn.textContent = 'COPY'; btn.classList.remove('copied'); }, 2000);
+}
+
+async function doHwidReset() {
+  const errEl = document.getElementById('dashError');
+  try {
+    const res = await fetch(`${API}/api/hwid/reset`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${token}` }
+    });
+    const data = await res.json();
+    if (!res.ok) { showErr(errEl, data.error); return; }
+    showErr(errEl, `HWID reset! Resets left: ${data.resetsLeft}`);
+    errEl.style.color = 'var(--green)';
+    loadDashboard();
+  } catch {
+    showErr(errEl, 'Connection failed');
+  }
+}
+
+function doLogout() {
+  token = null;
+  localStorage.removeItem('void_token');
+  document.getElementById('dashBox').style.display = 'none';
+  document.getElementById('loginBox').style.display = 'flex';
+  document.getElementById('loginUser').value = '';
+  document.getElementById('loginPass').value = '';
+}
+
+function showErr(el, msg) {
+  el.textContent = msg;
+  el.style.display = 'block';
+  el.style.color = 'var(--red)';
+  setTimeout(() => { el.style.display = 'none'; }, 4000);
+}
+
+// Enter key triggers login
+document.getElementById('loginPass').addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
+</script>
+</body>
+</html>
