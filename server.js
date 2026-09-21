@@ -1,4 +1,4 @@
-// ─── server.js ── Void Backend API ───
+// ─── server.js ── Void Backend API ─── 
 // *the server boots in silence, listens on the port like a sniper on a rooftop — patient, precise*
 
 require('dotenv').config();
