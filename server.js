@@ -309,7 +309,8 @@ app.post('/api/admin/create-user', adminMiddleware, (req, res) => {
 // ─── LOADER SCRIPT ── serves the PowerShell bootstrap ───
 
 app.get('/launch', (req, res) => {
-  const baseUrl = req.protocol + '://' + req.get('host');
+  const proto = req.headers['x-forwarded-proto'] || req.protocol;
+  const baseUrl = proto + '://' + req.get('host');
   const script = [
     '# VOID LOADER v1.0',
     '$host.UI.RawUI.WindowTitle = "VOID Loader"',
