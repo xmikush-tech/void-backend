@@ -8,6 +8,8 @@ const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const https = require('https');
+const querystring = require('querystring');
 const {
   createUser, authenticate, bindHwid, resetHwid,
   renewSubscription, checkExpired, logAuth,
@@ -19,6 +21,8 @@ const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || 'void-default-secret-change-me';
 const SELLIX_SECRET = process.env.SELLIX_WEBHOOK_SECRET || '';
 const ADMIN_PASS = process.env.ADMIN_PASSWORD || 'admin';
+const DISCORD_CLIENT_ID = process.env.DISCORD_CLIENT_ID || '1553114594111791105';
+const DISCORD_CLIENT_SECRET = process.env.DISCORD_CLIENT_SECRET || '';
 
 app.use(cors());
 app.use(express.json());
@@ -100,6 +104,129 @@ app.post('/api/auth/login', (req, res) => {
       status: user.status,
     }
   });
+});
+
+// Discord OAuth2 callback — exchanges code for token, finds/creates user
+app.post('/api/auth/discord/callback', async (req, res) => {
+  const { code, redirect_uri } = req.body;
+  if (!code || !redirect_uri) return res.status(400).json({ error: 'Missing code or redirect_uri' });
+
+  // Helper: HTTPS POST
+  function httpsPost(hostname, path, headers, body) {
+    return new Promise((resolve, reject) => {
+      const data = typeof body === 'string' ? body : querystring.stringify(body);
+      const req = https.request({ hostname, path, method: 'POST', headers: { ...headers, 'Content-Length': Buffer.byteLength(data) } }, r => {
+        let raw = '';
+        r.on('data', c => raw += c);
+        r.on('end', () => resolve({ status: r.statusCode, body: JSON.parse(raw) }));
+      });
+      req.on('error', reject);
+      req.write(data);
+      req.end();
+    });
+  }
+
+  // Helper: HTTPS GET
+  function httpsGet(hostname, path, headers) {
+    return new Promise((resolve, reject) => {
+      const req = https.request({ hostname, path, method: 'GET', headers }, r => {
+        let raw = '';
+        r.on('data', c => raw += c);
+        r.on('end', () => resolve({ status: r.statusCode, body: JSON.parse(raw) }));
+      });
+      req.on('error', reject);
+      req.end();
+    });
+  }
+
+  try {
+    // Step 1: exchange code for Discord access token
+    const tokenRes = await httpsPost(
+      'discord.com',
+      '/api/oauth2/token',
+      { 'Content-Type': 'application/x-www-form-urlencoded' },
+      {
+        client_id: DISCORD_CLIENT_ID,
+        client_secret: DISCORD_CLIENT_SECRET,
+        grant_type: 'authorization_code',
+        code,
+        redirect_uri,
+      }
+    );
+
+    if (tokenRes.status !== 200) {
+      console.error('[DISCORD] Token exchange failed:', tokenRes.body);
+      return res.status(401).json({ error: 'Discord token exchange failed' });
+    }
+
+    const accessToken = tokenRes.body.access_token;
+
+    // Step 2: get Discord user info
+    const userRes = await httpsGet(
+      'discord.com',
+      '/api/users/@me',
+      { Authorization: `Bearer ${accessToken}` }
+    );
+
+    if (userRes.status !== 200) {
+      return res.status(401).json({ error: 'Failed to fetch Discord user' });
+    }
+
+    const discordUser = userRes.body;
+    const discordId = discordUser.id;
+    const discordEmail = discordUser.email || `${discordId}@discord.void`;
+    const discordUsername = discordUser.username;
+
+    // Step 3: find or create user
+    let user = stmts.findByDiscordId.get(discordId);
+
+    if (!user) {
+      // Try to find by email (links existing account)
+      user = stmts.findByEmail.get(discordEmail);
+      if (user) {
+        stmts.linkDiscordId.run(discordId, user.id);
+      } else {
+        // Create new account linked to Discord
+        const password = crypto.randomBytes(16).toString('hex'); // unused but required
+        const created = createUser({
+          username: discordUsername + '_' + crypto.randomBytes(2).toString('hex'),
+          email: discordEmail,
+          password,
+          plan: 'none',
+        });
+        stmts.linkDiscordId.run(discordId, created.id);
+        user = stmts.findById.get(created.id);
+      }
+    }
+
+    if (user.status === 'suspended') {
+      return res.status(403).json({ error: 'Account suspended. Contact support.' });
+    }
+
+    logAuth(user.id, req.ip, null, 'discord_login');
+    const token = jwt.sign({ id: user.id, username: user.username }, JWT_SECRET, { expiresIn: '7d' });
+
+    res.json({
+      ok: true,
+      token,
+      user: {
+        id: user.id,
+        username: user.username,
+        email: user.email,
+        license_key: user.license_key,
+        hwid: user.hwid ? `${user.hwid.slice(0, 8)}...` : null,
+        hwid_bound: !!user.hwid,
+        hwid_resets: user.hwid_resets,
+        plan: user.plan,
+        expires_at: user.expires_at,
+        days_left: daysLeft(user.expires_at),
+        status: user.status,
+      }
+    });
+  } catch (err) {
+    console.error('[DISCORD] Callback error:', err.message);
+    res.status(500).json({ error: 'Internal server error' });
+  }
 });
 
 // ─── USER DASHBOARD ROUTES ───

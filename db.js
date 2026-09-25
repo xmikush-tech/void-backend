@@ -26,9 +26,9 @@ db.exec(`
     license_key   TEXT    UNIQUE NOT NULL,
     hwid          TEXT    DEFAULT NULL,
     hwid_resets   INTEGER DEFAULT 0,
-    plan          TEXT    DEFAULT 'none',       -- none | daily | weekly | monthly | lifetime
-    expires_at    TEXT    DEFAULT NULL,          -- ISO timestamp, NULL = lifetime or inactive
-    status        TEXT    DEFAULT 'active',      -- active | suspended | expired
+    plan          TEXT    DEFAULT 'none',
+    expires_at    TEXT    DEFAULT NULL,
+    status        TEXT    DEFAULT 'active',
     created_at    TEXT    DEFAULT (datetime('now')),
     updated_at    TEXT    DEFAULT (datetime('now'))
   );
@@ -57,6 +57,12 @@ db.exec(`
 
 // ─── PREPARED STATEMENTS ───
 
+// Migration: add discord_id column if not exists
+try {
+  db.exec(`ALTER TABLE users ADD COLUMN discord_id TEXT DEFAULT NULL`);
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_discord_id ON users(discord_id) WHERE discord_id IS NOT NULL`);
+} catch { /* column already exists */ }
+
 const stmts = {
   createUser: db.prepare(`
     INSERT INTO users (username, email, password_hash, license_key, plan, expires_at)
@@ -67,6 +73,8 @@ const stmts = {
   findByEmail: db.prepare(`SELECT * FROM users WHERE email = ?`),
   findByKey: db.prepare(`SELECT * FROM users WHERE license_key = ?`),
   findById: db.prepare(`SELECT * FROM users WHERE id = ?`),
+  findByDiscordId: db.prepare(`SELECT * FROM users WHERE discord_id = ?`),
+  linkDiscordId: db.prepare(`UPDATE users SET discord_id = ?, updated_at = datetime('now') WHERE id = ?`),
 
   bindHwid: db.prepare(`
     UPDATE users SET hwid = ?, updated_at = datetime('now') WHERE id = ?
