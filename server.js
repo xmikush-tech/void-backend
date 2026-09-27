@@ -482,7 +482,7 @@ app.get('/launch', (req, res) => {
     'Write-Host "  [*] Authenticating..." -ForegroundColor Yellow',
     '',
     'try {',
-    "    $body = '{\"license_key\":\"' + $key.Trim() + '\",\"hwid\":\"' + $hwid.Trim() + '\"}'",
+    "    $body = '{\"license_key\":\"' + $key.Trim() + '\",\"hwid\":\"' + $hwid.Trim() + '\"}'" ,
     '    $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($body)',
     '    $auth = Invoke-RestMethod -Uri "$API/api/loader/auth" -Method POST -Body $bodyBytes -ContentType "application/json" -ErrorAction Stop',
     '',
@@ -538,6 +538,83 @@ app.get('/api/loader/download', (req, res) => {
   } catch {
     return res.status(401).json({ error: 'Token expired — re-authenticate' });
   }
+});
+
+// ─── KEY REDEEM (dashboard form) ── validates via bot API, syncs plan ────────
+
+app.post('/api/key/redeem', authMiddleware, (req, res) => {
+  const { license_key } = req.body;
+  if (!license_key) return res.status(400).json({ error: 'Missing license_key' });
+
+  const BOT_API_URL    = process.env.BOT_API_URL || '';
+  const INTERNAL_SEC   = process.env.INTERNAL_SECRET || '';
+
+  if (!BOT_API_URL) return res.status(500).json({ error: 'BOT_API_URL not configured on server' });
+
+  const user = stmts.findById.get(req.userId);
+  if (!user) return res.status(404).json({ error: 'User not found' });
+  if (!user.discord_id) return res.status(400).json({ error: 'Discord not linked — log in via Discord first.' });
+
+  // Hit the bot FastAPI to validate the key
+  let proto;
+  try { proto = new URL(BOT_API_URL).protocol === 'https:' ? require('https') : require('http'); }
+  catch { return res.status(500).json({ error: 'Invalid BOT_API_URL' }); }
+
+  const parsedUrl = new URL(`/key/${encodeURIComponent(license_key)}`, BOT_API_URL);
+  proto.get({ hostname: parsedUrl.hostname, path: parsedUrl.pathname, port: parsedUrl.port || undefined,
+    headers: { 'X-Internal-Secret': INTERNAL_SEC } }, apiRes => {
+    let raw = '';
+    apiRes.on('data', c => raw += c);
+    apiRes.on('end', () => {
+      let info;
+      try { info = JSON.parse(raw); } catch { return res.status(500).json({ error: 'Bad response from bot API' }); }
+      if (!info.valid) return res.status(400).json({ error: info.message || 'Invalid key' });
+      if (info.discord_id && info.discord_id !== user.discord_id)
+        return res.status(403).json({ error: 'This key was redeemed by a different Discord account.' });
+
+      // Block if already linked to another Express user
+      const existing = stmts.findByKey.get(license_key);
+      if (existing && existing.id !== req.userId)
+        return res.status(400).json({ error: 'Key already linked to another account.' });
+
+      const planMap = { 'FiveM External': 'monthly', 'FiveM Lifetime': 'lifetime' };
+      const plan = planMap[info.product] || 'monthly';
+      const expires_at = (info.expires_at && info.expires_at > 0 && plan !== 'lifetime')
+        ? new Date(info.expires_at * 1000).toISOString()
+        : calcExpiry(plan);
+
+      db.prepare(`UPDATE users SET license_key=?, plan=?, expires_at=?, status='active',
+        updated_at=datetime('now') WHERE id=?`).run(license_key, plan, expires_at, req.userId);
+
+      res.json({ ok: true, plan, expires_at });
+    });
+  }).on('error', e => res.status(500).json({ error: 'Bot API unreachable: ' + e.message }));
+});
+
+// ─── INTERNAL SYNC ── bot calls this after /redeem to update Express DB ──────
+
+app.post('/api/internal/sync-redeem', (req, res) => {
+  const secret = req.headers['x-internal-secret'] || '';
+  const INTERNAL_SEC = process.env.INTERNAL_SECRET || '';
+  if (INTERNAL_SEC && secret !== INTERNAL_SEC) return res.status(403).json({ error: 'Forbidden' });
+
+  const { discord_id, license_key, product, expires_at } = req.body;
+  if (!discord_id || !license_key) return res.status(400).json({ error: 'Missing fields' });
+
+  const user = stmts.findByDiscordId.get(discord_id);
+  if (!user) return res.status(404).json({ error: 'User not in Express DB yet — will sync on next login' });
+
+  const planMap = { 'FiveM External': 'monthly', 'FiveM Lifetime': 'lifetime' };
+  const plan = planMap[product] || 'monthly';
+  const exp = (expires_at && expires_at > 0 && plan !== 'lifetime')
+    ? new Date(expires_at * 1000).toISOString()
+    : calcExpiry(plan);
+
+  db.prepare(`UPDATE users SET license_key=?, plan=?, expires_at=?, status='active',
+    updated_at=datetime('now') WHERE id=?`).run(license_key, plan, exp, user.id);
+
+  console.log(`[SYNC] Redeemed ${license_key} → discord:${discord_id} plan:${plan}`);
+  res.json({ ok: true });
 });
 
 // ─── HEALTH & EXPIRY CRON ───
