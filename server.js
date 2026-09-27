@@ -11,7 +11,7 @@ const path = require('path');
 const https = require('https');
 const querystring = require('querystring');
 const {
-  createUser, authenticate, bindHwid, resetHwid,
+  db, createUser, authenticate, bindHwid, resetHwid,
   renewSubscription, checkExpired, logAuth,
   stmts, daysLeft, generateKey, calcExpiry
 } = require('./db');
@@ -360,9 +360,6 @@ app.post('/api/webhook/sellix', express.raw({ type: '*/*' }), (req, res) => {
         });
 
         console.log(`[WEBHOOK] New user created: ${username} | Plan: ${plan} | Key: ${user.license_key}`);
-
-        // In production, you'd send an email here with the credentials
-        // For now, Sellix can deliver the credentials via its own email system
 
         res.json({ ok: true });
       } catch (err) {
