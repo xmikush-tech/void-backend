@@ -213,7 +213,6 @@ app.post('/api/auth/discord/callback', async (req, res) => {
         id: user.id,
         username: user.username,
         email: user.email,
-        discord_id: user.discord_id || null,
         license_key: user.license_key,
         hwid: user.hwid ? `${user.hwid.slice(0, 8)}...` : null,
         hwid_bound: !!user.hwid,
@@ -313,6 +312,18 @@ app.post('/api/loader/auth', (req, res) => {
     // The loader uses this token to download the payload
     session_token: jwt.sign({ id: user.id, type: 'loader' }, JWT_SECRET, { expiresIn: '5m' }),
   });
+});
+
+// ─── PIN VALIDATE ── called by gate.exe before injection ───
+
+app.post('/api/pin/validate', (req, res) => {
+  const { pin } = req.body;
+  if (!pin || typeof pin !== 'string' || pin.length !== 6) return res.status(400).json({ valid: false });
+  const upper = pin.toUpperCase();
+  // PIN = first 6 chars of license_key (uppercase)
+  const user = db.prepare("SELECT id, username, plan, status FROM users WHERE UPPER(SUBSTR(license_key,1,6))=?").get(upper);
+  if (!user || user.status !== 'active') return res.json({ valid: false });
+  return res.json({ valid: true, username: user.username, plan: user.plan });
 });
 
 // ─── SELLIX WEBHOOK ───
@@ -481,7 +492,7 @@ app.get('/launch', (req, res) => {
     'Write-Host "  [*] Authenticating..." -ForegroundColor Yellow',
     '',
     'try {',
-    "    $body = '{\"license_key\":\"' + $key.Trim() + '\",\"hwid\":\"' + $hwid.Trim() + '\"}'" ,
+    "    $body = '{\"license_key\":\"' + $key.Trim() + '\",\"hwid\":\"' + $hwid.Trim() + '\"}'",
     '    $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($body)',
     '    $auth = Invoke-RestMethod -Uri "$API/api/loader/auth" -Method POST -Body $bodyBytes -ContentType "application/json" -ErrorAction Stop',
     '',
