@@ -5,7 +5,7 @@ require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const jwt = require('jsonwebtoken');
-const crypto = require('crypto'); 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const https = require('https');
@@ -213,6 +213,7 @@ app.post('/api/auth/discord/callback', async (req, res) => {
         id: user.id,
         username: user.username,
         email: user.email,
+        discord_id: user.discord_id || null,
         license_key: user.license_key,
         hwid: user.hwid ? `${user.hwid.slice(0, 8)}...` : null,
         hwid_bound: !!user.hwid,
@@ -240,6 +241,7 @@ app.get('/api/me', authMiddleware, (req, res) => {
     id: user.id,
     username: user.username,
     email: user.email,
+    discord_id: user.discord_id || null,
     license_key: user.license_key,
     hwid: user.hwid ? `${user.hwid.slice(0, 8)}...` : null,
     hwid_bound: !!user.hwid,
