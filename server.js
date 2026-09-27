@@ -574,8 +574,14 @@ app.post('/api/key/redeem', authMiddleware, (req, res) => {
       if (existing && existing.id !== req.userId)
         return res.status(400).json({ error: 'Key already linked to another account.' });
 
-      const planMap = { 'FiveM External': 'monthly', 'FiveM Lifetime': 'lifetime' };
-      const plan = planMap[info.product] || 'monthly';
+      function durationToPlan(days) {
+        if (!days || days <= 0) return 'monthly';
+        if (days <= 7)  return 'weekly';
+        if (days <= 31) return 'monthly';
+        if (days >= 300) return 'yearly';
+        return 'monthly';
+      }
+      const plan = info.product === 'FiveM Lifetime' ? 'lifetime' : durationToPlan(info.duration);
       const expires_at = (info.expires_at && info.expires_at > 0 && plan !== 'lifetime')
         ? new Date(info.expires_at * 1000).toISOString()
         : calcExpiry(plan);
@@ -601,8 +607,16 @@ app.post('/api/internal/sync-redeem', (req, res) => {
   const user = stmts.findByDiscordId.get(discord_id);
   if (!user) return res.status(404).json({ error: 'User not in Express DB yet — will sync on next login' });
 
-  const planMap = { 'FiveM External': 'monthly', 'FiveM Lifetime': 'lifetime' };
-  const plan = planMap[product] || 'monthly';
+  // duration not in this payload — derive from expires_at delta or fall back to product name
+  function durationToPlanFromExpiry(expiresUnix) {
+    if (!expiresUnix || expiresUnix <= 0) return 'monthly';
+    const days = Math.round((expiresUnix - Date.now() / 1000) / 86400);
+    if (days <= 7)  return 'weekly';
+    if (days <= 31) return 'monthly';
+    if (days >= 300) return 'yearly';
+    return 'monthly';
+  }
+  const plan = product === 'FiveM Lifetime' ? 'lifetime' : durationToPlanFromExpiry(expires_at);
   const exp = (expires_at && expires_at > 0 && plan !== 'lifetime')
     ? new Date(expires_at * 1000).toISOString()
     : calcExpiry(plan);
