@@ -176,6 +176,7 @@ app.post('/api/auth/discord/callback', async (req, res) => {
     const discordId = discordUser.id;
     const discordEmail = discordUser.email || `${discordId}@discord.void`;
     const discordUsername = discordUser.username;
+    const discordAvatar = discordUser.avatar || null;
 
     // Step 3: find or create user
     let user = stmts.findByDiscordId.get(discordId);
@@ -203,6 +204,10 @@ app.post('/api/auth/discord/callback', async (req, res) => {
       return res.status(403).json({ error: 'Account suspended. Contact support.' });
     }
 
+    // Save avatar hash every login (can change)
+    stmts.updateAvatar.run(discordAvatar, user.id);
+    user = stmts.findById.get(user.id);
+
     logAuth(user.id, req.ip, null, 'discord_login');
     const token = jwt.sign({ id: user.id, username: user.username }, JWT_SECRET, { expiresIn: '7d' });
 
@@ -213,6 +218,8 @@ app.post('/api/auth/discord/callback', async (req, res) => {
         id: user.id,
         username: user.username,
         email: user.email,
+        discord_id: user.discord_id || null,
+        avatar: user.avatar || null,
         license_key: user.license_key,
         hwid: user.hwid ? `${user.hwid.slice(0, 8)}...` : null,
         hwid_bound: !!user.hwid,
@@ -241,6 +248,7 @@ app.get('/api/me', authMiddleware, (req, res) => {
     username: user.username,
     email: user.email,
     discord_id: user.discord_id || null,
+    avatar: user.avatar || null,
     license_key: user.license_key,
     hwid: user.hwid ? `${user.hwid.slice(0, 8)}...` : null,
     hwid_bound: !!user.hwid,
