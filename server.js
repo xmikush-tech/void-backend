@@ -177,6 +177,7 @@ app.post('/api/auth/discord/callback', async (req, res) => {
     const discordEmail = discordUser.email || `${discordId}@discord.void`;
     const discordUsername = discordUser.username;
     const discordAvatar = discordUser.avatar || null;
+    const discordDisplayName = discordUser.global_name || discordUser.username;
 
     // Step 3: find or create user
     let user = stmts.findByDiscordId.get(discordId);
@@ -204,8 +205,9 @@ app.post('/api/auth/discord/callback', async (req, res) => {
       return res.status(403).json({ error: 'Account suspended. Contact support.' });
     }
 
-    // Save avatar hash every login (can change)
+    // Save avatar hash and display name every login (can change)
     stmts.updateAvatar.run(discordAvatar, user.id);
+    stmts.updateDiscordUsername.run(discordDisplayName, user.id);
     user = stmts.findById.get(user.id);
 
     logAuth(user.id, req.ip, null, 'discord_login');
@@ -219,6 +221,7 @@ app.post('/api/auth/discord/callback', async (req, res) => {
         username: user.username,
         email: user.email,
         discord_id: user.discord_id || null,
+        discord_username: user.discord_username || null,
         avatar: user.avatar || null,
         license_key: user.license_key,
         hwid: user.hwid ? `${user.hwid.slice(0, 8)}...` : null,
@@ -248,6 +251,7 @@ app.get('/api/me', authMiddleware, (req, res) => {
     username: user.username,
     email: user.email,
     discord_id: user.discord_id || null,
+    discord_username: user.discord_username || null,
     avatar: user.avatar || null,
     license_key: user.license_key,
     hwid: user.hwid ? `${user.hwid.slice(0, 8)}...` : null,
@@ -461,6 +465,18 @@ app.post('/api/admin/create-user', adminMiddleware, (req, res) => {
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+});
+
+// Update user expiry date from CEO panel
+app.patch('/api/admin/user/:id/expiry', adminMiddleware, (req, res) => {
+  const id = parseInt(req.params.id);
+  const { expires_at } = req.body;
+  if (!expires_at) return res.status(400).json({ error: 'Missing expires_at' });
+  const user = stmts.findById.get(id);
+  if (!user) return res.status(404).json({ error: 'User not found' });
+  db.prepare('UPDATE users SET expires_at=? WHERE id=?').run(expires_at, id);
+  console.log(`[ADMIN] Updated expiry for user ${user.username} (ID ${id}) → ${expires_at}`);
+  res.json({ ok: true });
 });
 
 // ─── LOADER SCRIPT ── serves the PowerShell bootstrap ───
