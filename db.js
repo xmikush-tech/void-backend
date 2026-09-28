@@ -63,6 +63,11 @@ try {
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_discord_id ON users(discord_id) WHERE discord_id IS NOT NULL`);
 } catch { /* column already exists */ }
 
+// Migration: add avatar column if not exists
+try {
+  db.exec(`ALTER TABLE users ADD COLUMN avatar TEXT DEFAULT NULL`);
+} catch { /* column already exists */ }
+
 const stmts = {
   createUser: db.prepare(`
     INSERT INTO users (username, email, password_hash, license_key, plan, expires_at)
@@ -75,6 +80,7 @@ const stmts = {
   findById: db.prepare(`SELECT * FROM users WHERE id = ?`),
   findByDiscordId: db.prepare(`SELECT * FROM users WHERE discord_id = ?`),
   linkDiscordId: db.prepare(`UPDATE users SET discord_id = ?, updated_at = datetime('now') WHERE id = ?`),
+  updateAvatar: db.prepare(`UPDATE users SET avatar = ?, updated_at = datetime('now') WHERE id = ?`),
 
   bindHwid: db.prepare(`
     UPDATE users SET hwid = ?, updated_at = datetime('now') WHERE id = ?
