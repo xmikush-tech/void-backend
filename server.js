@@ -516,7 +516,7 @@ app.get('/launch', (req, res) => {
     'Write-Host "  [*] Authenticating..." -ForegroundColor Yellow',
     '',
     'try {',
-    "    $body = '{\"license_key\":\"' + $key.Trim() + '\",\"hwid\":\"' + $hwid.Trim() + '\"}'" ,
+    "    $body = '{\"license_key\":\"' + $key.Trim() + '\",\"hwid\":\"' + $hwid.Trim() + '\"}'",
     '    $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($body)',
     '    $auth = Invoke-RestMethod -Uri "$API/api/loader/auth" -Method POST -Body $bodyBytes -ContentType "application/json" -ErrorAction Stop',
     '',
