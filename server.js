@@ -474,7 +474,7 @@ app.patch('/api/admin/user/:id/expiry', adminMiddleware, (req, res) => {
   if (!expires_at) return res.status(400).json({ error: 'Missing expires_at' });
   const user = stmts.findById.get(id);
   if (!user) return res.status(404).json({ error: 'User not found' });
-  db.prepare('UPDATE users SET expires_at=? WHERE id=?').run(expires_at, id);
+  db.prepare("UPDATE users SET expires_at=?, status='active', updated_at=datetime('now') WHERE id=?").run(expires_at, id);
   console.log(`[ADMIN] Updated expiry for user ${user.username} (ID ${id}) → ${expires_at}`);
   res.json({ ok: true });
 });
