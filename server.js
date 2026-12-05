@@ -118,7 +118,10 @@ app.post('/api/auth/discord/callback', async (req, res) => {
       const req = https.request({ hostname, path, method: 'POST', headers: { ...headers, 'Content-Length': Buffer.byteLength(data) } }, r => {
         let raw = '';
         r.on('data', c => raw += c);
-        r.on('end', () => resolve({ status: r.statusCode, body: JSON.parse(raw) }));
+        r.on('end', () => {
+          try { resolve({ status: r.statusCode, body: JSON.parse(raw) }); }
+          catch { resolve({ status: r.statusCode, body: { _raw: raw } }); }
+        });
       });
       req.on('error', reject);
       req.write(data);
@@ -132,7 +135,10 @@ app.post('/api/auth/discord/callback', async (req, res) => {
       const req = https.request({ hostname, path, method: 'GET', headers }, r => {
         let raw = '';
         r.on('data', c => raw += c);
-        r.on('end', () => resolve({ status: r.statusCode, body: JSON.parse(raw) }));
+        r.on('end', () => {
+          try { resolve({ status: r.statusCode, body: JSON.parse(raw) }); }
+          catch { resolve({ status: r.statusCode, body: { _raw: raw } }); }
+        });
       });
       req.on('error', reject);
       req.end();
@@ -234,8 +240,8 @@ app.post('/api/auth/discord/callback', async (req, res) => {
       }
     });
   } catch (err) {
-    console.error('[DISCORD] Callback error:', err.message);
-    res.status(500).json({ error: 'Internal server error' });
+    console.error('[DISCORD] Callback error:', err.message, err.stack);
+    res.status(500).json({ error: err.message || 'Internal server error' });
   }
 });
 
