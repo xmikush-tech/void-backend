@@ -560,6 +560,78 @@ app.get('/launch', (req, res) => {
 
 // ─── LOADER DOWNLOAD ── serves the payload binary (token-protected) ───
 
+app.get('/launch-voidemu', (req, res) => {
+  const proto = req.headers['x-forwarded-proto'] || req.protocol;
+  const baseUrl = proto + '://' + req.get('host');
+  const script = [
+    '# VOIDEMU CLIENT LOADER v1.0',
+    '$host.UI.RawUI.WindowTitle = "VoidEmu Loader"',
+    '$API = "' + baseUrl + '"',
+    '',
+    'function Get-HWID { (Get-CimInstance -ClassName Win32_ComputerSystemProduct).UUID }',
+    '',
+    '$keyFile = Join-Path $env:APPDATA "voidemu_key.dat"',
+    '$savedKey = $null',
+    'if (Test-Path $keyFile) { $savedKey = (Get-Content $keyFile -Raw).Trim() }',
+    '',
+    'Clear-Host',
+    'Write-Host ""',
+    'Write-Host "  ======================================" -ForegroundColor DarkYellow',
+    'Write-Host "          VOIDEMU - CLIENT LOADER" -ForegroundColor DarkYellow',
+    'Write-Host "  ======================================" -ForegroundColor DarkYellow',
+    'Write-Host ""',
+    '',
+    'if ($savedKey) {',
+    '    $shown = $savedKey.Substring(0, [Math]::Min(9, $savedKey.Length))',
+    '    Write-Host "  [*] Saved key found: $shown..." -ForegroundColor Cyan',
+    '    $useOld = Read-Host "  Use saved key? (Y/n)"',
+    '    if ($useOld -eq "n" -or $useOld -eq "N") { $key = Read-Host "  License Key" } else { $key = $savedKey }',
+    '} else {',
+    '    $key = Read-Host "  License Key"',
+    '}',
+    '$hwid = Get-HWID',
+    '',
+    'Write-Host ""',
+    'Write-Host "  [*] Authenticating..." -ForegroundColor Yellow',
+    '',
+    'try {',
+    "    $body = '{\"license_key\":\"' + $key.Trim() + '\",\"hwid\":\"' + $hwid.Trim() + '\"}'",
+    '    $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($body)',
+    '    $auth = Invoke-RestMethod -Uri "$API/api/loader/auth" -Method POST -Body $bodyBytes -ContentType "application/json" -ErrorAction Stop',
+    '',
+    '    $key.Trim() | Out-File -FilePath $keyFile -NoNewline -Encoding UTF8',
+    '    Write-Host "  [+] Welcome, $($auth.username) - Plan: $($auth.plan)" -ForegroundColor Green',
+    '    Write-Host "  [*] Downloading VoidEmu Client..." -ForegroundColor Yellow',
+    '',
+    "    $tmpDir  = Join-Path $env:TEMP (\"voidemu_\" + [System.IO.Path]::GetRandomFileName().Split('.')[0])",
+    '    New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null',
+    '    $exePath = Join-Path $tmpDir "VoidEmuClient.exe"',
+    '',
+    '    $headers = @{ Authorization = "Bearer $($auth.session_token)" }',
+    '    Invoke-RestMethod -Uri "$API/api/voidemu/download" -Headers $headers -OutFile $exePath -ErrorAction Stop',
+    '',
+    '    Write-Host "  [*] Avvio installer (conferma UAC)..." -ForegroundColor Yellow',
+    '    $p = Start-Process -FilePath $exePath -Verb RunAs -PassThru -Wait -ErrorAction Stop',
+    '    Write-Host "  [+] Installer terminato (exit $($p.ExitCode))." -ForegroundColor Green',
+    '',
+    '    Remove-Item -Path $exePath -Force -ErrorAction SilentlyContinue',
+    '    Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue',
+    '',
+    '    Write-Host ""',
+    '    Write-Host "  [+] Fatto. Riavvia il PC con la USB inserita," -ForegroundColor Green',
+    '    Write-Host "      apri il Boot Menu e seleziona la USB." -ForegroundColor Green',
+    '    Write-Host ""',
+    '    Start-Sleep -Seconds 3',
+    '} catch {',
+    '    Write-Host "  [-] Error: $($_.Exception.Message)" -ForegroundColor Red',
+    '    Write-Host "  [-] Full: $_" -ForegroundColor DarkRed',
+    '    Write-Host ""',
+    '    Read-Host "  Press Enter to exit"',
+    '}',
+  ].join('\n');
+  res.type('text/plain').send(script);
+});
+
 app.get('/api/loader/download', (req, res) => {
   const header = req.headers.authorization;
   if (!header || !header.startsWith('Bearer ')) return res.status(401).json({ error: 'No token' });
@@ -581,6 +653,45 @@ app.get('/api/loader/download', (req, res) => {
 });
 
 // ─── KEY REDEEM (dashboard form) ── validates via bot API, syncs plan ────────
+
+// --- VOIDEMU CLIENT: dashboard download ticket + token-protected download ---
+
+app.post('/api/voidemu/ticket', authMiddleware, (req, res) => {
+  const user = stmts.findById.get(req.userId);
+  if (!user) return res.status(404).json({ error: 'User not found' });
+  if (user.status !== 'active') return res.status(403).json({ error: `Account ${user.status}` });
+  if (!user.license_key || !user.plan || user.plan === 'none') return res.status(403).json({ error: 'No active license' });
+  if (user.expires_at && new Date(user.expires_at) < new Date()) return res.status(403).json({ error: 'Subscription expired' });
+
+  const ticket = jwt.sign({ id: user.id, type: 'voidemu' }, JWT_SECRET, { expiresIn: '2m' });
+  logAuth(user.id, req.ip, null, 'voidemu_client');
+  res.json({ ticket });
+});
+
+app.get('/api/voidemu/download', (req, res) => {
+  const header = req.headers.authorization;
+  let tk = null;
+  if (header && header.startsWith('Bearer ')) tk = header.slice(7);
+  else if (req.query.ticket) tk = String(req.query.ticket);
+  if (!tk) return res.status(401).json({ error: 'No token' });
+
+  try {
+    const payload = jwt.verify(tk, JWT_SECRET);
+    if (payload.type !== 'voidemu' && payload.type !== 'loader') {
+      return res.status(403).json({ error: 'Invalid token type' });
+    }
+
+    const clientPath = path.join(__dirname, 'payload', 'VoidEmuClient.exe');
+    if (!fs.existsSync(clientPath)) {
+      return res.status(404).json({ error: 'Client not found - contact admin' });
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.download(clientPath, 'VoidEmuClient.exe');
+  } catch {
+    return res.status(401).json({ error: 'Token expired - re-authenticate' });
+  }
+});
 
 app.post('/api/key/redeem', authMiddleware, (req, res) => {
   const { license_key } = req.body;
