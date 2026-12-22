@@ -132,7 +132,7 @@ const stmts = {
     VALUES (@user_id, @sellix_order, @amount, @currency, @plan)
   `),
 
-  allUsers: db.prepare(`SELECT id, username, email, discord_id, discord_username, license_key, hwid, plan, expires_at, status, created_at FROM users ORDER BY id DESC`),
+  allUsers: db.prepare(`SELECT id, username, email, discord_id, discord_username, license_key, hwid, plan, expires_at, status, panel_ip, created_at FROM users ORDER BY id DESC`),
 
   insertLicense: db.prepare(`
     INSERT OR IGNORE INTO licenses (user_id, license_key, plan, expires_at, created_at)
