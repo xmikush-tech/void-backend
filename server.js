@@ -275,6 +275,13 @@ app.get('/api/me', authMiddleware, (req, res) => {
     days_left: daysLeft(user.expires_at),
     status: user.status,
     is_admin: isAdminDiscordId(user.discord_id),
+    licenses: stmts.licensesForUser.all(user.id).map(l => ({
+      license_key: l.license_key,
+      plan: l.plan,
+      expires_at: l.expires_at,
+      status: (!l.expires_at || new Date(l.expires_at) > new Date()) ? 'active' : 'expired',
+      created_at: l.created_at,
+    })),
   });
 });
 
@@ -437,7 +444,69 @@ app.post('/api/webhook/sellix', express.raw({ type: '*/*' }), (req, res) => {
 app.get('/api/admin/users', adminMiddleware, (req, res) => {
   const users = stmts.allUsers.all();
   const count = stmts.countUsers.get();
-  res.json({ total: count.count, users });
+  const allLicenses = stmts.licensesByUserIds.all();
+  const byUser = {};
+  for (const l of allLicenses) {
+    (byUser[l.user_id] = byUser[l.user_id] || []).push({
+      license_key: l.license_key,
+      plan: l.plan,
+      expires_at: l.expires_at,
+      status: (!l.expires_at || new Date(l.expires_at) > new Date()) ? 'active' : 'expired',
+      created_at: l.created_at,
+    });
+  }
+  const usersWithLicenses = users.map(u => ({ ...u, licenses: byUser[u.id] || [] }));
+  res.json({ total: count.count, users: usersWithLicenses });
+});
+
+// One-time backfill: import every key ever redeemed (per the bot's own key ledger)
+// into the licenses table, for all users who have a discord_id linked.
+app.post('/api/admin/import-bot-keys', adminMiddleware, async (req, res) => {
+  const BOT_API_URL = process.env.BOT_API_URL || '';
+  if (!BOT_API_URL) return res.status(500).json({ error: 'BOT_API_URL not configured' });
+  const users = stmts.allUsers.all().filter(u => u.discord_id);
+  let imported = 0;
+  const errors = [];
+
+  function durationToPlan(days) {
+    if (!days || days <= 7) return 'weekly';
+    if (days <= 31) return 'monthly';
+    if (days <= 366) return 'yearly';
+    return 'lifetime';
+  }
+
+  for (const u of users) {
+    try {
+      const url = new URL(`/admin/keys-by-discord/${u.discord_id}`, BOT_API_URL);
+      const proto = url.protocol === 'https:' ? require('https') : require('http');
+      const body = await new Promise((resolve, reject) => {
+        proto.get({ hostname: url.hostname, path: url.pathname, port: url.port || undefined,
+          headers: { 'X-Internal-Secret': process.env.INTERNAL_SECRET || '' } }, r => {
+          let raw = ''; r.on('data', c => raw += c);
+          r.on('end', () => { try { resolve(JSON.parse(raw)); } catch { resolve(null); } });
+        }).on('error', reject);
+      });
+      if (!body || !Array.isArray(body.keys)) continue;
+      for (const k of body.keys) {
+        const plan = durationToPlan(k.duration);
+        // guard against absurd/overflowing timestamps (treat as lifetime/no expiry)
+        const safeExpiry = (k.expires_at && k.expires_at > 0 && k.expires_at < 4102444800) // < year 2100
+          ? new Date(k.expires_at * 1000).toISOString()
+          : null;
+        const info = stmts.insertLicense.run({
+          user_id: u.id,
+          license_key: k.key,
+          plan,
+          expires_at: safeExpiry,
+          created_at: k.redeemed_at ? new Date(k.redeemed_at * 1000).toISOString() : new Date().toISOString(),
+        });
+        if (info.changes > 0) imported++;
+      }
+    } catch (e) {
+      errors.push({ discord_id: u.discord_id, error: e.message });
+    }
+  }
+  res.json({ ok: true, imported, errors });
 });
 
 app.post('/api/admin/suspend/:id', adminMiddleware, (req, res) => {
@@ -750,6 +819,7 @@ app.post('/api/key/redeem', authMiddleware, (req, res) => {
 
       db.prepare(`UPDATE users SET license_key=?, plan=?, expires_at=?, status='active',
         updated_at=datetime('now') WHERE id=?`).run(license_key, plan, expires_at, req.userId);
+      stmts.insertLicense.run({ user_id: req.userId, license_key, plan, expires_at, created_at: new Date().toISOString() });
 
       res.json({ ok: true, plan, expires_at });
     });
@@ -785,6 +855,7 @@ app.post('/api/internal/sync-redeem', (req, res) => {
 
   db.prepare(`UPDATE users SET license_key=?, plan=?, expires_at=?, status='active',
     updated_at=datetime('now') WHERE id=?`).run(license_key, plan, exp, user.id);
+  stmts.insertLicense.run({ user_id: user.id, license_key, plan, expires_at: exp, created_at: new Date().toISOString() });
 
   console.log(`[SYNC] Redeemed ${license_key} → discord:${discord_id} plan:${plan}`);
   res.json({ ok: true });

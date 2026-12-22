@@ -53,6 +53,15 @@ db.exec(`
     success       INTEGER DEFAULT 1,
     created_at    TEXT    DEFAULT (datetime('now'))
   );
+
+  CREATE TABLE IF NOT EXISTS licenses (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER NOT NULL REFERENCES users(id),
+    license_key   TEXT    UNIQUE NOT NULL,
+    plan          TEXT    DEFAULT 'none',
+    expires_at    TEXT    DEFAULT NULL,
+    created_at    TEXT    DEFAULT (datetime('now'))
+  );
 `);
 
 // ─── PREPARED STATEMENTS ───
@@ -118,6 +127,13 @@ const stmts = {
   `),
 
   allUsers: db.prepare(`SELECT id, username, email, discord_id, discord_username, license_key, hwid, plan, expires_at, status, created_at FROM users ORDER BY id DESC`),
+
+  insertLicense: db.prepare(`
+    INSERT OR IGNORE INTO licenses (user_id, license_key, plan, expires_at, created_at)
+    VALUES (@user_id, @license_key, @plan, @expires_at, @created_at)
+  `),
+  licensesForUser: db.prepare(`SELECT * FROM licenses WHERE user_id = ? ORDER BY created_at DESC`),
+  licensesByUserIds: db.prepare(`SELECT * FROM licenses WHERE user_id IN (SELECT id FROM users)`),
 
   countUsers: db.prepare(`SELECT COUNT(*) as count FROM users`),
 
