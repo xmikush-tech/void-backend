@@ -115,6 +115,10 @@ const stmts = {
     UPDATE users SET plan = ?, expires_at = ?, status = 'active', updated_at = datetime('now') WHERE id = ?
   `),
 
+  updatePassword: db.prepare(`
+    UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?
+  `),
+
   suspendUser: db.prepare(`
     UPDATE users SET status = 'suspended', updated_at = datetime('now') WHERE id = ?
   `),
@@ -180,11 +184,15 @@ function daysLeft(expiresAt) {
 
 // ─── PUBLIC API ───
 
-function createUser({ username, email, password, plan }) {
+function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
-  const password_hash = salt + ':' + crypto.scryptSync(password, salt, 64).toString('hex');
+  return salt + ':' + crypto.scryptSync(password, salt, 64).toString('hex');
+}
+
+function createUser({ username, email, password, plan, expires_at: customExpiry }) {
+  const password_hash = hashPassword(password);
   const license_key = generateKey();
-  const expires_at = calcExpiry(plan);
+  const expires_at = customExpiry !== undefined ? customExpiry : calcExpiry(plan);
 
   const result = stmts.createUser.run({ username, email, password_hash, license_key, plan, expires_at });
   return { id: result.lastInsertRowid, username, email, license_key, plan, expires_at };
@@ -193,10 +201,19 @@ function createUser({ username, email, password, plan }) {
 function authenticate(username, password) {
   const user = stmts.findByUsername.get(username);
   if (!user) return null;
-  const [salt, hash] = user.password_hash.split(':');
+  const parts = String(user.password_hash || '').split(':');
+  if (parts.length !== 2) return null;
+  const [salt, hash] = parts;
   const computed = crypto.scryptSync(password, salt, 64).toString('hex');
   if (hash !== computed) return null;
   return user;
+}
+
+function setPassword(userId, password) {
+  const user = stmts.findById.get(userId);
+  if (!user) return { error: 'User not found' };
+  stmts.updatePassword.run(hashPassword(password), userId);
+  return { ok: true };
 }
 
 function bindHwid(userId, hwid) {
@@ -234,7 +251,7 @@ function logAuth(userId, ip, hwid, action, success = true) {
 }
 
 module.exports = {
-  db, stmts, generateKey, calcExpiry, daysLeft,
-  createUser, authenticate, bindHwid, resetHwid,
+  db, stmts, generateKey, calcExpiry, daysLeft, hashPassword,
+  createUser, authenticate, setPassword, bindHwid, resetHwid,
   renewSubscription, checkExpired, logAuth
 };

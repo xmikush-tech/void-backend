@@ -12,7 +12,7 @@ const path = require('path');
 const https = require('https');
 const querystring = require('querystring');
 const {
-  db, createUser, authenticate, bindHwid, resetHwid,
+  db, createUser, authenticate, setPassword, bindHwid, resetHwid,
   renewSubscription, checkExpired, logAuth,
   stmts, daysLeft, generateKey, calcExpiry
 } = require('./db');
@@ -317,11 +317,67 @@ app.post('/api/hwid/reset', authMiddleware, (req, res) => {
   res.json(result);
 });
 
-// ─── LOADER AUTH ── called by the PowerShell loader ───
+// ─── LOADER AUTH ── called by the desktop loader (username + password) and
+// legacy PowerShell launchers (license_key) ───
+
+function signLoaderToken(user, hwid, ttl) {
+  const payload = { id: user.id, type: 'loader' };
+  if (hwid) payload.hwid = hwid;
+  return jwt.sign(payload, JWT_SECRET, { expiresIn: ttl });
+}
 
 app.post('/api/loader/auth', (req, res) => {
-  const { license_key, hwid } = req.body;
-  if (!license_key || !hwid) return res.status(400).json({ error: 'Missing license_key or hwid' });
+  const body = req.body || {};
+  const hwid = typeof body.hwid === 'string' ? body.hwid.trim() : '';
+  if (!hwid) return res.status(400).json({ error: 'Missing hwid' });
+
+  // New flow: username + password (desktop GUI loader)
+  if (body.username !== undefined || body.password !== undefined) {
+    const username = typeof body.username === 'string' ? body.username.trim() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (!username || !password) {
+      return res.status(400).json({ error: 'Missing username or password' });
+    }
+
+    let user = null;
+    try { user = authenticate(username, password); } catch { user = null; }
+    if (!user) {
+      return res.status(401).json({ error: 'Invalid username or password' });
+    }
+    if (user.status !== 'active') {
+      logAuth(user.id, req.ip, hwid, 'launch', false);
+      return res.status(403).json({ error: `Account ${user.status}` });
+    }
+    if (user.expires_at && new Date(user.expires_at) < new Date()) {
+      logAuth(user.id, req.ip, hwid, 'launch', false);
+      return res.status(403).json({ error: 'Subscription expired' });
+    }
+    if (!user.plan || user.plan === 'none') {
+      logAuth(user.id, req.ip, hwid, 'launch', false);
+      return res.status(403).json({ error: 'No active license on this account' });
+    }
+    if (user.hwid && user.hwid !== hwid) {
+      logAuth(user.id, req.ip, hwid, 'launch', false);
+      return res.status(403).json({ error: 'HWID mismatch. Contact support for reset.' });
+    }
+    if (!user.hwid) {
+      bindHwid(user.id, hwid);
+    }
+
+    logAuth(user.id, req.ip, hwid, 'launch');
+
+    return res.json({
+      ok: true,
+      username: user.username,
+      plan: user.plan,
+      expires_at: user.expires_at,
+      session_token: signLoaderToken(user, hwid, '24h'),
+    });
+  }
+
+  // Legacy flow: license_key (PowerShell /launch and /launch-voidemu scripts)
+  const { license_key } = body;
+  if (!license_key) return res.status(400).json({ error: 'Missing license_key or hwid' });
 
   const user = stmts.findByKey.get(license_key);
   if (!user) return res.status(401).json({ error: 'Invalid license key' });
@@ -353,8 +409,56 @@ app.post('/api/loader/auth', (req, res) => {
     username: user.username,
     plan: user.plan,
     expires_at: user.expires_at,
-    // The loader uses this token to download the payload
-    session_token: jwt.sign({ id: user.id, type: 'loader' }, JWT_SECRET, { expiresIn: '5m' }),
+    // The legacy loader uses this token to download the payload
+    session_token: signLoaderToken(user, null, '5m'),
+  });
+});
+
+// ─── LOADER HEARTBEAT ── keeps the loader session alive while void.exe runs ───
+
+app.post('/api/loader/heartbeat', (req, res) => {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'No token' });
+  }
+
+  let payload;
+  try {
+    payload = jwt.verify(header.slice(7), JWT_SECRET);
+  } catch {
+    return res.status(401).json({ error: 'Invalid or expired token' });
+  }
+  if (payload.type !== 'loader') {
+    return res.status(401).json({ error: 'Invalid token type' });
+  }
+
+  const user = stmts.findById.get(payload.id);
+  if (!user) return res.status(401).json({ error: 'User not found' });
+  if (user.status !== 'active') {
+    return res.status(403).json({ error: `Account ${user.status}` });
+  }
+  if (user.expires_at && new Date(user.expires_at) < new Date()) {
+    return res.status(403).json({ error: 'Subscription expired' });
+  }
+  if (!user.plan || user.plan === 'none') {
+    return res.status(403).json({ error: 'No active license on this account' });
+  }
+
+  const body = req.body || {};
+  const hwid = typeof body.hwid === 'string' ? body.hwid.trim() : '';
+  if (payload.hwid && hwid && payload.hwid !== hwid) {
+    return res.status(403).json({ error: 'HWID mismatch' });
+  }
+  if (user.hwid && hwid && user.hwid !== hwid) {
+    return res.status(403).json({ error: 'HWID mismatch' });
+  }
+
+  res.json({
+    ok: true,
+    username: user.username,
+    plan: user.plan,
+    expires_at: user.expires_at,
+    status: user.status,
   });
 });
 
@@ -549,16 +653,48 @@ app.delete('/api/admin/user/:id', adminMiddleware, (req, res) => {
 
 // Manual user creation by admin
 app.post('/api/admin/create-user', adminMiddleware, (req, res) => {
-  const { username, email, password, plan } = req.body;
-  if (!username || !email || !password || !plan) {
-    return res.status(400).json({ error: 'Missing fields' });
+  const body = req.body || {};
+  const username = typeof body.username === 'string' ? body.username.trim() : '';
+  const password = typeof body.password === 'string' ? body.password : '';
+  const plan = body.plan || 'monthly';
+  let email = typeof body.email === 'string' ? body.email.trim() : '';
+  if (!username || !password) {
+    return res.status(400).json({ error: 'Missing fields: username, password' });
   }
+  if (!email) email = `${username}@void.local`;
+
+  // Optional explicit expiry (CEO panel end date); ignored for lifetime plans
+  const endRaw = body.end_date || body.expires_at;
+  let customExpiry;
+  if (plan !== 'lifetime' && endRaw) {
+    const d = new Date(endRaw);
+    if (!isNaN(d.getTime())) customExpiry = d.toISOString();
+  }
+
   try {
-    const user = createUser({ username, email, password, plan });
+    const user = createUser({ username, email, password, plan, expires_at: customExpiry });
     res.json({ ok: true, user });
   } catch (err) {
+    if (err.message && err.message.includes('UNIQUE')) {
+      return res.status(409).json({ error: 'Username or email already exists' });
+    }
     res.status(500).json({ error: err.message });
   }
+});
+
+// Set a user's password (username + password login, both dashboard and loader)
+app.post('/api/admin/set-password/:id', adminMiddleware, (req, res) => {
+  const id = parseInt(req.params.id);
+  const { password } = req.body || {};
+  if (typeof password !== 'string' || password.length < 4 || password.length > 128) {
+    return res.status(400).json({ error: 'Password must be 4-128 characters' });
+  }
+  const user = stmts.findById.get(id);
+  if (!user) return res.status(404).json({ error: 'User not found' });
+  const result = setPassword(id, password);
+  if (result.error) return res.status(400).json(result);
+  console.log(`[ADMIN] Password updated for user ${user.username} (ID ${id})`);
+  res.json({ ok: true, id, username: user.username });
 });
 
 // Update user expiry date from CEO panel
