@@ -275,6 +275,7 @@ app.get('/api/me', authMiddleware, (req, res) => {
     days_left: daysLeft(user.expires_at),
     status: user.status,
     is_admin: isAdminDiscordId(user.discord_id),
+    panel_ip: user.panel_ip || null,
     licenses: stmts.licensesForUser.all(user.id).map(l => ({
       license_key: l.license_key,
       plan: l.plan,
@@ -283,6 +284,16 @@ app.get('/api/me', authMiddleware, (req, res) => {
       created_at: l.created_at,
     })),
   });
+});
+
+// Save the Web Panel IP on the account so it syncs across devices
+app.post('/api/panel-ip', authMiddleware, (req, res) => {
+  const { ip } = req.body;
+  if (!ip || typeof ip !== 'string' || ip.length > 64) {
+    return res.status(400).json({ error: 'Invalid IP' });
+  }
+  stmts.updatePanelIp.run(ip.trim(), req.userId);
+  res.json({ ok: true, panel_ip: ip.trim() });
 });
 
 // Bind HWID — called by the loader on first launch

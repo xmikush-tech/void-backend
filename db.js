@@ -82,6 +82,11 @@ try {
   db.exec(`ALTER TABLE users ADD COLUMN discord_username TEXT DEFAULT NULL`);
 } catch { /* column already exists */ }
 
+// Migration: add panel_ip column if not exists (synced Web Panel address per account)
+try {
+  db.exec(`ALTER TABLE users ADD COLUMN panel_ip TEXT DEFAULT NULL`);
+} catch { /* column already exists */ }
+
 const stmts = {
   createUser: db.prepare(`
     INSERT INTO users (username, email, password_hash, license_key, plan, expires_at)
@@ -96,6 +101,7 @@ const stmts = {
   linkDiscordId: db.prepare(`UPDATE users SET discord_id = ?, updated_at = datetime('now') WHERE id = ?`),
   updateAvatar: db.prepare(`UPDATE users SET avatar = ?, updated_at = datetime('now') WHERE id = ?`),
   updateDiscordUsername: db.prepare(`UPDATE users SET discord_username = ?, updated_at = datetime('now') WHERE id = ?`),
+  updatePanelIp: db.prepare(`UPDATE users SET panel_ip = ?, updated_at = datetime('now') WHERE id = ?`),
 
   bindHwid: db.prepare(`
     UPDATE users SET hwid = ?, updated_at = datetime('now') WHERE id = ?
