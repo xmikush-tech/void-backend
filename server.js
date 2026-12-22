@@ -23,6 +23,11 @@ const SELLIX_SECRET = process.env.SELLIX_WEBHOOK_SECRET || '';
 const ADMIN_PASS = process.env.ADMIN_PASSWORD || 'admin';
 const DISCORD_CLIENT_ID = process.env.DISCORD_CLIENT_ID || '1553114594111791105';
 const DISCORD_CLIENT_SECRET = process.env.DISCORD_CLIENT_SECRET || '';
+const ADMIN_DISCORD_IDS = (process.env.ADMIN_DISCORD_IDS || '')
+  .split(',').map(s => s.trim()).filter(Boolean);
+function isAdminDiscordId(discordId) {
+  return !!discordId && ADMIN_DISCORD_IDS.includes(String(discordId));
+}
 
 app.use(cors());
 app.use(express.json());
@@ -237,6 +242,7 @@ app.post('/api/auth/discord/callback', async (req, res) => {
         expires_at: user.expires_at,
         days_left: daysLeft(user.expires_at),
         status: user.status,
+        is_admin: isAdminDiscordId(user.discord_id),
       }
     });
   } catch (err) {
@@ -267,6 +273,7 @@ app.get('/api/me', authMiddleware, (req, res) => {
     expires_at: user.expires_at,
     days_left: daysLeft(user.expires_at),
     status: user.status,
+    is_admin: isAdminDiscordId(user.discord_id),
   });
 });
 

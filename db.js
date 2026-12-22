@@ -117,7 +117,7 @@ const stmts = {
     VALUES (@user_id, @sellix_order, @amount, @currency, @plan)
   `),
 
-  allUsers: db.prepare(`SELECT id, username, email, license_key, hwid, plan, expires_at, status, created_at FROM users ORDER BY id DESC`),
+  allUsers: db.prepare(`SELECT id, username, email, discord_id, discord_username, license_key, hwid, plan, expires_at, status, created_at FROM users ORDER BY id DESC`),
 
   countUsers: db.prepare(`SELECT COUNT(*) as count FROM users`),
 
