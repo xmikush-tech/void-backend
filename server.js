@@ -463,12 +463,15 @@ app.post('/api/loader/device-token', (req, res) => {
 
   const device_token = signLoaderToken(user, hwid, DEVICE_TOKEN_TTL, { device: true });
   logAuth(user.id, req.ip, hwid, 'device_token');
+  const info = loaderUserInfo(user);
   res.json({
     ok: true,
     device_token,
     username: user.username,
+    discord_username: info.discord_username,
     plan: user.plan,
     expires_at: user.expires_at,
+    days_left: info.days_left,
   });
 });
 
@@ -1187,6 +1190,27 @@ async function announceRelease(rel) {
   }
 }
 
+// Profile snapshot for the client menu widget (Discord name + expiry).
+// Lifetime plans have no expiry: daysLeft() returns Infinity, exposed as null.
+function loaderUserInfo(user) {
+  const dl = daysLeft(user.expires_at);
+  return {
+    username: user.username,
+    discord_username: user.discord_username || null,
+    plan: user.plan,
+    expires_at: user.expires_at || null,
+    days_left: Number.isFinite(dl) ? dl : null,
+  };
+}
+
+// Profile for the authenticated device (client menu bottom-left widget)
+app.get('/api/loader/me', (req, res) => {
+  const access = verifyLoaderAccess(req);
+  if (!access.ok) return res.status(access.status).json({ error: access.error });
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ ok: true, ...loaderUserInfo(access.user) });
+});
+
 // Public manifest (dashboard / website): version + changelog only
 app.get('/api/manifest', (req, res) => {
   const rel = stmts.currentRelease.get();
@@ -1213,6 +1237,7 @@ app.get('/api/loader/manifest', (req, res) => {
     min_stage: rel.min_stage || '1.0.0',
     download_url: `/api/loader/client/${encodeURIComponent(rel.version)}`,
     published_at: rel.published_at ? String(rel.published_at).replace(' ', 'T') + 'Z' : null,
+    ...loaderUserInfo(access.user),
   });
 });
 
