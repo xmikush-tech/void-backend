@@ -6,17 +6,17 @@ La catena USB resta la stessa; in questo aggiornamento cambia solo lo stage (`cl
 
 - `BOOTX64.EFI`, `payload.bin`, `vxdrv.sys`, driver/processi nascosti: **invariati**
 - `trigger.bin`: invariato in questo giro (contiene già il fix kpayload del 25/12/2026: attende l'uscita dello stage sull'handle del processo e pulisce subito `C:\Windows\Temp\void_client.exe`)
-- `E:\EFI\Void\client.bin`: `void_stage.exe` v1.0.2 cifrato in formato vcrypt (stesso formato del vecchio `client.bin`)
+- `E:\EFI\Void\client.bin`: `void_stage.exe` v1.0.3 cifrato in formato vcrypt (stesso formato del vecchio `client.bin`); il dialog di attivazione è stato ridisegnato (tema scuro, logo Void, campo license key con placeholder, errori inline)
 
 Al prossimo inject (FiveM):
 
-1. kpayload avvia `C:\Windows\Temp\void_client.exe` (lo stage v1.0.2) nel contesto della sessione di FiveM.
+1. kpayload avvia `C:\Windows\Temp\void_client.exe` (lo stage v1.0.3) nel contesto della sessione di FiveM.
 2. Lo stage cerca la USB Void: unità rimovibile con etichetta `PUBLIC` e marker `EFI\Void\trigger.bin`, `EFI\Void\payload.bin`, `EFI\Void\client.bin`. La USB di backup `F:` (`EFI_USB`) viene ignorata.
 3. Carica il token dispositivo da `<USB>:\EFI\Void\devices\<HWID>\device.dat` (DPAPI `LOCAL_MACHINE` + entropia HWID, stesso formato v1 dei token già emessi).
    - Se il token sulla USB manca o non è valido e su PC esiste un vecchio `C:\ProgramData\Void\device.dat` valido per l'HWID corrente, lo migra sulla USB e lo usa.
    - Rimuove sempre `C:\ProgramData\Void` (file azzerati e cancellati, cartelle rimosse; se qualcosa è bloccato, pianifica la cancellazione al riavvio). La cartella non viene mai più creata.
    - Se la USB non c'è: exit 9 con messaggio `Chiavetta USB Void non trovata.`
-   - Se il token per l'HWID corrente manca: dialog `Void - Attivazione`; la license key viene salvata **solo sulla USB** in `EFI\Void\devices\<HWID>\device.dat` e il client prosegue nello stesso inject. `Annulla` termina con exit 2.
+   - Se il token per l'HWID corrente manca: dialog `Void - Attivazione` (v1.0.3: finestra scura con angoli arrotondati e logo Void, campo license key con placeholder `VOID-XXXX-XXXX-XXXX-XXXX` e bordo bianco quando attivo, errori inline con icona, pulsanti `Attiva`/`Annulla`, chiusura con X, Esc o Alt+F4; Tab sposta il focus, Invio conferma); la license key viene salvata **solo sulla USB** in `EFI\Void\devices\<HWID>\device.dat` e il client prosegue nello stesso inject. `Annulla` termina con exit 2.
 4. Chiama `GET /api/loader/manifest`. **Nessuna cache locale e nessun fallback offline**: ogni inject scarica e verifica il blob dal server.
 5. Scarica `GET /api/loader/client/<version>`, verifica SHA-256 e decifra vcrypt in memoria.
 6. Scrive il client reale in `%TEMP%\void_run_<rand>.exe`, lo avvia, aspetta l'uscita, poi lo azzera e lo elimina.
@@ -31,7 +31,7 @@ Pubblicando una nuova release dal backend, tutti i client prendono la nuova vers
 
 ## Stato deploy (25/12/2026)
 
-- Backend live: `https://void-backend-production-ec7c.up.railway.app` — repo `xmikush-tech/void-backend` `main` (stage v1.0.2, fix cleanup kpayload, endpoint admin releases)
+- Backend live: `https://void-backend-production-ec7c.up.railway.app` — repo `xmikush-tech/void-backend` `main` (stage v1.0.3 con nuovo dialog di attivazione, fix cleanup kpayload, endpoint admin releases; `min_stage` resta 1.0.2)
 - Railway: progetto `steadfast-alignment`, ambiente `production`, servizio `void-backend`, volume `void-backend-volume` montato su `/data`
 - Variabili applicate: `DEVICE_TOKEN_TTL=365d`, `RELEASES_DIR=/data/releases`; `JWT_SECRET` e `ADMIN_PASSWORD` ruotati (nuova admin key in `C:\Users\mik\Documents\void_admin_key.txt`, non nel repo)
 - Release corrente: `1.0.0` (pubblicata il 25/12/2026, `min_stage=1.0.2` dal 25/12/2026, blob 4.692.504 byte, sha256 `82f880517813b6b6c77e7b51fe57513a30b36d357b3cf3bdbc62550f02389c72`; il client reale e il blob sono invariati, cambia solo `min_stage`)
@@ -41,8 +41,8 @@ Pubblicando una nuova release dal backend, tutti i client prendono la nuova vers
   - colonna `HWID` nella tabella utenti (anche nelle card mobile), ricerca per HWID, refresh automatico ogni 5 secondi mentre la sessione admin è sbloccata e ricarica dei dati a ogni riapertura della tab
   - su 401/403 la sessione admin si richiude e cancella la chiave; il logout pulisce tutto
   - l'HWID viene associato dal backend già quando il cliente inserisce la license key (`POST /api/loader/auth`), quindi compare nella dashboard al refresh successivo senza altri passaggi
-- USB `E:`: **aggiornata** il 25/12/2026 — `E:\EFI\Void\client.bin` = `client_stage.bin` v1.0.2 (sha256 `a726c08e…1e9c`, 416.280 byte); `trigger.bin` invariato (sha256 `97d6fd48…98d5`, 23.064 byte); `payload.bin`, file nascosti e `BOOTX64.EFI` invariati. Backup: `C:\VoidBackup\client_old.bin` (vecchio client), `C:\VoidBackup\client_stage_1.0.1.bin` (stage precedente), `C:\VoidBackup\trigger_prev.bin`. Rollout verificato con `Write-VolumeCache`.
-- Da fare sul PC di test: riavvio con la USB aggiornata e inject reale con FiveM. Con lo stage v1.0.2 il vecchio `C:\ProgramData\Void` viene ripulito al primo inject; se c'era un `device.dat` legacy valido per l'HWID corrente viene prima migrato sulla USB e il dialog non compare. Verificare poi USB, assenza di `C:\ProgramData\Void`, dashboard con HWID e pulizia dei temp (sezione 6).
+- USB `E:`: **aggiornata** il 25/12/2026 — `E:\EFI\Void\client.bin` = `client_stage.bin` v1.0.3 (dialog di attivazione ridisegnato con logo Void; sha256 `e546ebc8…f667`, 470.040 byte); `trigger.bin` invariato (sha256 `97d6fd48…98d5`, 23.064 byte); `payload.bin`, file nascosti (`DeviceMgr_UE5u.sys`, `SearchIdx_B5Nu.exe`) e `BOOTX64.EFI` invariati; `devices\00-1E-64-73-61-EB\device.dat` intatto. Backup: `C:\VoidBackup\client_old.bin` (vecchio client), `C:\VoidBackup\client_stage_1.0.1.bin` e `C:\VoidBackup\client_stage_1.0.2.bin` (stage precedenti), `C:\VoidBackup\trigger_prev.bin`. Rollout verificato con `Write-VolumeCache`. La release `1.0.0` (`min_stage=1.0.2`) resta valida: gli stage 1.0.2 già in giro continuano a funzionare, il nuovo dialog compare con il `client.bin` v1.0.3.
+- Da fare sul PC di test: riavvio con la USB aggiornata e inject reale con FiveM. Con lo stage v1.0.2/v1.0.3 il vecchio `C:\ProgramData\Void` viene ripulito al primo inject; se c'era un `device.dat` legacy valido per l'HWID corrente viene prima migrato sulla USB e il dialog non compare. Verificare poi USB, assenza di `C:\ProgramData\Void`, dashboard con HWID e pulizia dei temp (sezione 6). Sul nuovo PC: reset HWID dal pannello CEO prima di attivare, poi il dialog v1.0.3 chiede la license key al primo inject.
 
 ---
 
@@ -55,11 +55,11 @@ Sono in `backend\` in questo pacchetto:
 | `db.js` | tabella `releases` + prepared statement |
 | `server.js` | endpoint manifest/client/device-token + admin releases + annuncio Discord |
 | `env.example` | nuove variabili d'ambiente |
-| `stage\*` | sorgenti di `void_stage.exe` v1.0.2 e `void_activate.exe` + `build_stage.bat` |
+| `stage\*` | sorgenti di `void_stage.exe` v1.0.3 (dialog ridisegnato; `void_logo.h` = logo Void incorporato come mappa alpha) e `void_activate.exe` + `build_stage.bat` |
 | `tools\publish-release.ps1` | script di pubblicazione (cifra, carica, pubblica, annuncia) |
 | `AUTOUPDATE.md` | questo documento |
 
-Per questo aggiornamento sono cambiati solo stage (`stage\*`, `dist\client_stage.bin`, `dist\void_activate.exe`) e questo documento. `BOOTX64.EFI`, `payload.bin`, `trigger.bin`, driver e processi nascosti restano invariati.
+Per questo aggiornamento (dialog v1.0.3) sono cambiati solo `stage\void_stage.cpp`, `stage\vs_common.h`, `stage\void_logo.h`, `dist\*` e questo documento. `BOOTX64.EFI`, `payload.bin`, `trigger.bin`, driver e processi nascosti restano invariati. Il backend non va rideployato per il solo dialog: `min_stage` resta `1.0.2`.
 
 Build locale (opzionale, solo se tocchi `stage\`):
 
@@ -67,7 +67,7 @@ Build locale (opzionale, solo se tocchi `stage\`):
 backend\stage\build_stage.bat
 ```
 
-Genera `build\void_stage.exe` (GUI, `/MT`, v1.0.2) e `build\void_activate.exe` (console, `/MT`); entrambi compilano con `/utf-8` per i messaggi accentati.
+Genera `build\void_stage.exe` (GUI, `/MT`, v1.0.3) e `build\void_activate.exe` (console, `/MT`); entrambi compilano con `/utf-8` per i messaggi accentati. Il dialog usa GDI + `msimg32` (`AlphaBlend`) e il logo incorporato in `stage\void_logo.h` (nessuna risorsa esterna, nessuna dipendenza runtime aggiuntiva); la UI scala con il DPI di sistema (per-monitor v2).
 Per cifrare lo stage nel formato USB:
 
 ```powershell
@@ -161,7 +161,7 @@ Una volta per cliente/PC. Il token vive **solo sulla USB Void**:
 
 Una cartella per ogni HWID: sulla stessa USB possono coesistere più clienti/PC diversi, ognuno con il proprio `device.dat`.
 
-- Primo inject (token assente per l'HWID corrente): `void_stage.exe` mostra il dialog nativo `Void - Attivazione` (topmost), chiede la license key, salva il token sulla USB e continua lo stesso inject. Nessun file viene scritto in `C:\ProgramData\Void`.
+- Primo inject (token assente per l'HWID corrente): `void_stage.exe` mostra il dialog `Void - Attivazione` (topmost, v1.0.3: finestra scura senza bordo con angoli arrotondati, logo Void + wordmark, campo license key con placeholder e bordo bianco quando attivo, stato/errori inline con icona, pulsanti `Attiva`/`Annulla` con stati hover/focus, X di chiusura, trascinabile dall'intestazione; Tab/Invio/Esc funzionanti), chiede la license key, salva il token sulla USB e continua lo stesso inject. Nessun file viene scritto in `C:\ProgramData\Void`.
 - Gli inject successivi con la stessa USB e lo stesso HWID non mostrano più nulla.
 - Se si usa la stessa USB su un PC con HWID diverso, il token di quell'HWID non esiste ancora: lo stage mostra il dialog e crea una nuova cartella `devices\<NUOVO-HWID>`; i token degli altri HWID restano intatti.
 - Errori nel dialog (chiave non valida, HWID già attivato, licenza scaduta, rete, USB assente, USB non scrivibile) restano inline con possibilità di riprovare; `Annulla` termina con exit 2 senza salvare nulla.
@@ -169,7 +169,7 @@ Una cartella per ogni HWID: sulla stessa USB possono coesistere più clienti/PC 
 - `--no-ui` (solo test) sopprime il dialog: senza token per l'HWID corrente esce con exit 2 (o 9 se manca la USB).
 - Migrazione legacy: se sulla USB non c'è un token valido per l'HWID corrente ma esiste `C:\ProgramData\Void\device.dat` (scritto dallo stage <= 1.0.1) valido per lo stesso HWID, lo stage lo copia in `EFI\Void\devices\<HWID>\device.dat` sulla USB e lo usa. In ogni caso `C:\ProgramData\Void` (inclusi cache e log legacy) viene azzerata e rimossa; se la rimozione è bloccata viene pianificata al riavvio.
 
-`dist\void_activate.exe` (console, `/MT`, v1.0.2) resta disponibile per attivazione preventiva, username/password, stato e HWID:
+`dist\void_activate.exe` (console, `/MT`, v1.0.3) resta disponibile per attivazione preventiva, username/password, stato e HWID:
 
 ```text
 void_activate.exe                                   modalità interattiva (license key oppure username/password)
@@ -192,11 +192,11 @@ void_activate.exe --api <url>                       backend alternativo (default
 
 ## 5. Rollout USB (fatto il 25/12/2026; procedura di riferimento)
 
-Rollout del 25/12/2026 completato: `E:\EFI\Void\client.bin` = `dist\client_stage.bin` v1.0.2; `trigger.bin` resta quello del rollout precedente. Procedura eseguita:
+Rollout del 25/12/2026 completato: `E:\EFI\Void\client.bin` = `dist\client_stage.bin` v1.0.3 (dialog con logo Void); `trigger.bin`, `payload.bin`, file nascosti e `BOOTX64.EFI` restano quelli del rollout precedente. Procedura eseguita:
 
 ```powershell
 New-Item -ItemType Directory -Force C:\VoidBackup | Out-Null
-Copy-Item E:\EFI\Void\client.bin C:\VoidBackup\client_stage_1.0.1.bin -Force
+Copy-Item E:\EFI\Void\client.bin C:\VoidBackup\client_stage_1.0.2.bin -Force
 
 Copy-Item .\dist\client_stage.bin E:\EFI\Void\client.bin -Force
 Write-VolumeCache -DriveLetter E
@@ -209,7 +209,7 @@ Hash attesi (rollout attuale):
 
 | File | Dimensione | SHA-256 |
 |---|---:|---|
-| `client.bin` (= `client_stage.bin` v1.0.2) | 416.280 | `A726C08E5222C1CCE1BC9D281CEB5F76DA5A308E96C65EAD99044151ABBD1E9C` |
+| `client.bin` (= `client_stage.bin` v1.0.3) | 470.040 | `E546EBC883B2E2DCC9A2C44E643DA7681945CB4146B8C6F3CB1FD7404555F667` |
 | `payload.bin` (invariato) | 34.840 | `DF5F85A57F33CBF2528044CA60B541BA6930517C2801F19272747F6F56252092` |
 | `trigger.bin` (fix cleanup kpayload) | 23.064 | `97D6FD485CAC261A5CF831F67CEFE21410480205249BA7DA0D07096A329798D5` |
 | `DeviceMgr_UE5u.sys` (nascosto, invariato) | 21.504 | `C1A27DD7B0B6D371B12FAB4675538835F88EFAA0A6B1F4F84A1979B01ECE5546` |
@@ -222,13 +222,13 @@ Regole:
 - Dopo ogni scrittura sulla USB: `Write-VolumeCache -DriveLetter E`.
 - I file nascosti si vedono solo con `-Force`; non toccarli. La USB di backup `F:` (`EFI_USB`) non va toccata.
 - Le release client successive **non** cambiano `client.bin` sulla USB: cambia solo il manifest sul backend. `client.bin` si aggiorna solo se in futuro cambia lo stage (nuova `client_stage.bin` + `min_stage`).
-- Rollback dello stage: ricopia `C:\VoidBackup\client_stage_1.0.1.bin` in `E:\EFI\Void\client.bin` e riporta `min_stage` a `1.0.1` con `publish-release.ps1 -Version 1.0.0 -MetaOnly -MinStage 1.0.1 -ChangelogFile ...`, poi `Write-VolumeCache -DriveLetter E`. Rollback completo al vecchio client senza auto-update: `C:\VoidBackup\client_old.bin` in `E:\EFI\Void\client.bin` e `C:\VoidBackup\trigger_prev.bin` in `E:\EFI\Void\trigger.bin`, poi `Write-VolumeCache -DriveLetter E`.
+- Rollback dello stage v1.0.3: ricopia `C:\VoidBackup\client_stage_1.0.2.bin` in `E:\EFI\Void\client.bin` e `Write-VolumeCache -DriveLetter E` (nessun cambio backend: `min_stage` è già `1.0.2` e accetta lo stage 1.0.2 con il vecchio dialog). Rollback a stage <= 1.0.1: ricopia `C:\VoidBackup\client_stage_1.0.1.bin` e riporta `min_stage` a `1.0.1` con `publish-release.ps1 -Version 1.0.0 -MetaOnly -MinStage 1.0.1 -ChangelogFile ...`, poi `Write-VolumeCache -DriveLetter E`. Rollback completo al vecchio client senza auto-update: `C:\VoidBackup\client_old.bin` in `E:\EFI\Void\client.bin` e `C:\VoidBackup\trigger_prev.bin` in `E:\EFI\Void\trigger.bin`, poi `Write-VolumeCache -DriveLetter E`.
 
 ---
 
 ## 6. Test reale (dopo il rollout USB del 25/12/2026)
 
-1. avvia il PC con la USB aggiornata, entra in FiveM. Al primo inject con lo stage v1.0.2:
+1. avvia il PC con la USB aggiornata, entra in FiveM. Al primo inject con lo stage v1.0.3:
    - se esiste un `C:\ProgramData\Void\device.dat` legacy valido per l'HWID corrente, lo stage lo migra in `E:\EFI\Void\devices\<HWID>\device.dat`, rimuove `C:\ProgramData\Void` e parte senza dialog;
    - altrimenti compare il dialog `Void - Attivazione` (se manca la USB compare invece l'errore `Chiavetta USB Void non trovata.`, exit 9).
 2. inserisci la license key reale e premi `Attiva`: il dialog si chiude, il token viene salvato in `E:\EFI\Void\devices\<HWID>\device.dat`, il client reale parte nello stesso inject. L'HWID è già associato lato backend e compare nella dashboard admin entro il refresh automatico (5 s).
@@ -238,7 +238,7 @@ Regole:
    - `C:\Windows\Temp\void_client.exe` e `%TEMP%\void_run_*.exe` non restano su disco;
    - nessun altro file creato su PC (niente cache, niente log).
 4. log: in produzione non c'è `stage.log`; usa DebugView/DebugView++ per vedere `OutputDebugStringA`. Attesi, tra gli altri:
-   - `stage v1.0.2 start`
+   - `stage v1.0.3 start`
    - `usb found: E:\` (oppure `usb not found`)
    - `usb token load failed: missing` / `legacy token migrated to USB` / `token ok: user=... saved_hwid=...`
    - `legacy data dir removed`

@@ -1,4 +1,4 @@
-// ============================================================================
+﻿// ============================================================================
 //  void_stage.cpp — Void client auto-update stage (GUI, /MT)
 //
 //  kpayload drops this binary as C:\Windows\Temp\void_client.exe and launches
@@ -17,6 +17,10 @@
 //  Test flags: --api <url>  --no-ui
 // ============================================================================
 #include "vs_stage.h"
+#include <windowsx.h>
+#include <cmath>
+#include "void_logo.h"
+#pragma comment(lib, "msimg32.lib")
 #include <process.h>
 #include <new>
 
@@ -34,16 +38,40 @@ static int stage_fail(int code, const std::wstring& body) {
 }
 
 // ── First-run activation dialog (license key -> device.dat) ─────────────────
+//  Borderless dark dialog, painted with GDI and the embedded Void brand mark.
 
 static const wchar_t* const kActClass = L"VoidStageActivation";
+static const wchar_t* const kBtnClass = L"VoidStageButton";
 static const UINT WM_APP_ACT_DONE = WM_APP + 101;
 
 enum {
     IDC_ACT_EDIT = 2001,
     IDC_ACT_OK = 2002,
     IDC_ACT_CANCEL = 2003,
-    IDC_ACT_STATUS = 2004,
 };
+
+enum { BTN_KIND_PRIMARY = 1, BTN_KIND_SECONDARY = 2 };
+
+// Logical layout (96-dpi units, scaled at runtime).
+static const int kActW = 520;
+static const int kActH = 456;
+static const int kBtnPad = 6; // transparent focus-ring margin around the visual button
+
+static const COLORREF kBgTop       = RGB(15, 15, 19);
+static const COLORREF kBgBottom    = RGB(7, 7, 10);
+static const COLORREF kBorderCol   = RGB(38, 38, 47);
+static const COLORREF kTextCol     = RGB(244, 244, 247);
+static const COLORREF kTextDim     = RGB(156, 156, 168);
+static const COLORREF kTextFaint   = RGB(88, 88, 100);
+static const COLORREF kTextLabel   = RGB(140, 140, 152);
+static const COLORREF kFieldBg     = RGB(18, 18, 23);
+static const COLORREF kFieldLine   = RGB(46, 46, 56);
+static const COLORREF kFieldFocus  = RGB(236, 236, 243);
+static const COLORREF kErrCol      = RGB(255, 116, 116);
+static const COLORREF kErrDot      = RGB(229, 72, 77);
+static const COLORREF kFocusRing   = RGB(236, 236, 243);
+static const COLORREF kTextTag     = RGB(126, 126, 140);
+static const COLORREF kPlaceholder = RGB(82, 82, 98);
 
 struct ActivationJob {
     ApiUrl api;
@@ -53,21 +81,47 @@ struct ActivationJob {
     HWND hwnd = nullptr;
 };
 
+struct BtnData {
+    int kind = BTN_KIND_SECONDARY;
+    int dpi = 96;
+    HFONT font = nullptr;
+    bool hover = false;
+    bool pressed = false;
+    bool focused = false;
+};
+
 struct ActivationUi {
     HWND hwnd = nullptr;
     HWND hEdit = nullptr;
     HWND hOk = nullptr;
     HWND hCancel = nullptr;
-    HWND hStatus = nullptr;
-    HFONT hFont = nullptr;
-    HFONT hTitleFont = nullptr;
+    int dpi = 96;
+    HFONT hHeading = nullptr;
+    HFONT hBody = nullptr;
+    HFONT hLabel = nullptr;
+    HFONT hEditFont = nullptr;
+    HFONT hWord = nullptr;
+    HFONT hTag = nullptr;
+    HFONT hBtn = nullptr;
+    HFONT hFooter = nullptr;
+    HFONT hStatus = nullptr;
+    HFONT hBang = nullptr;
+    HBRUSH hFieldBrush = nullptr;
+    HICON hIconBig = nullptr;
+    HICON hIconSmall = nullptr;
+    WNDPROC edit_orig = nullptr;
     const ApiUrl* api = nullptr;
     const std::string* hwid = nullptr;
+    std::wstring status_text;
+    RECT close_rc{};
     bool busy = false;
     bool activated = false;
     bool cancelled = false;
     bool status_error = false;
     bool window_destroyed = false;
+    bool edit_focused = false;
+    bool close_hover = false;
+    bool close_pressed = false;
     HANDLE hThread = nullptr;
     ActivationJob* job = nullptr;
     ActivationResult result;
@@ -109,28 +163,488 @@ static std::wstring format_activation_error(const ActivationResult& ar) {
     return buf;
 }
 
-static HFONT make_ui_font(int num, int den, LONG weight) {
-    NONCLIENTMETRICSW ncm{};
-    ncm.cbSize = sizeof(ncm);
-    LOGFONTW lf{};
-    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0)) {
-        lf = ncm.lfMessageFont;
-    } else {
-        lf.lfHeight = -12;
-        lf.lfWeight = FW_NORMAL;
-        lf.lfCharSet = DEFAULT_CHARSET;
-        wcscpy_s(lf.lfFaceName, L"Segoe UI");
+static HFONT make_px_font(int px, LONG weight) {
+    if (px < 1) px = 1;
+    return CreateFontW(-px, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                       DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+}
+
+static COLORREF gradient_color(int y, int h) {
+    if (h <= 1) return kBgTop;
+    int t = y < 0 ? 0 : (y > h - 1 ? h - 1 : y);
+    int r = GetRValue(kBgTop) + (GetRValue(kBgBottom) - GetRValue(kBgTop)) * t / (h - 1);
+    int g = GetGValue(kBgTop) + (GetGValue(kBgBottom) - GetGValue(kBgTop)) * t / (h - 1);
+    int b = GetBValue(kBgTop) + (GetBValue(kBgBottom) - GetBValue(kBgTop)) * t / (h - 1);
+    return RGB(r, g, b);
+}
+
+static void fill_round_rect(HDC dc, int x, int y, int w, int h, int r, COLORREF fill) {
+    HBRUSH br = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(PS_NULL, 0, 0);
+    HGDIOBJ ob = SelectObject(dc, br);
+    HGDIOBJ op = SelectObject(dc, pen);
+    RoundRect(dc, x, y, x + w, y + h, r * 2, r * 2);
+    SelectObject(dc, op);
+    SelectObject(dc, ob);
+    DeleteObject(br);
+    DeleteObject(pen);
+}
+
+static void stroke_round_rect(HDC dc, int x, int y, int w, int h, int r, COLORREF color, int thick) {
+    if (thick < 1) thick = 1;
+    HPEN pen = CreatePen(PS_SOLID, thick, color);
+    HGDIOBJ op = SelectObject(dc, pen);
+    HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    RoundRect(dc, x, y, x + w, y + h, r * 2, r * 2);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(pen);
+}
+
+static void fill_circle(HDC dc, int cx, int cy, int r, COLORREF fill) {
+    HBRUSH br = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(PS_NULL, 0, 0);
+    HGDIOBJ ob = SelectObject(dc, br);
+    HGDIOBJ op = SelectObject(dc, pen);
+    Ellipse(dc, cx - r, cy - r, cx + r + 1, cy + r + 1);
+    SelectObject(dc, op);
+    SelectObject(dc, ob);
+    DeleteObject(br);
+    DeleteObject(pen);
+}
+
+static void draw_text_line(HDC dc, HFONT font, COLORREF color, int x, int y, const wchar_t* text) {
+    HGDIOBJ of = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, color);
+    TextOutW(dc, x, y, text, (int)wcslen(text));
+    SelectObject(dc, of);
+}
+
+static int draw_tracked_text(HDC dc, HFONT font, COLORREF color, int x, int y, const wchar_t* text, int extra) {
+    HGDIOBJ of = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, color);
+    int cx = x;
+    for (const wchar_t* p = text; *p; p++) {
+        TextOutW(dc, cx, y, p, 1);
+        SIZE sz{};
+        GetTextExtentPoint32W(dc, p, 1, &sz);
+        cx += sz.cx + extra;
     }
-    if (num != den && lf.lfHeight != 0) lf.lfHeight = (lf.lfHeight * num) / den;
-    if (weight) lf.lfWeight = weight;
-    return CreateFontIndirectW(&lf);
+    SelectObject(dc, of);
+    return cx - x;
+}
+
+// White-on-transparent brand mark: area-averaged from the embedded coverage map
+// so it stays crisp at any DPI, then alpha-blended through a 32-bpp DIB.
+static void draw_logo_alpha(HDC dc, int x, int y, int dw, int dh) {
+    if (dw <= 0 || dh <= 0) return;
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = dw;
+    bi.bmiHeader.biHeight = -dh;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        return;
+    }
+    uint8_t* dst = (uint8_t*)bits;
+    for (int py = 0; py < dh; py++) {
+        int sy0 = (int)((int64_t)py * kVoidLogoH / dh);
+        int sy1 = (int)((int64_t)(py + 1) * kVoidLogoH / dh);
+        if (sy1 <= sy0) sy1 = sy0 + 1;
+        if (sy1 > kVoidLogoH) sy1 = kVoidLogoH;
+        if (sy0 >= kVoidLogoH) sy0 = kVoidLogoH - 1;
+        for (int px = 0; px < dw; px++) {
+            int sx0 = (int)((int64_t)px * kVoidLogoW / dw);
+            int sx1 = (int)((int64_t)(px + 1) * kVoidLogoW / dw);
+            if (sx1 <= sx0) sx1 = sx0 + 1;
+            if (sx1 > kVoidLogoW) sx1 = kVoidLogoW;
+            if (sx0 >= kVoidLogoW) sx0 = kVoidLogoW - 1;
+            uint32_t sum = 0, cnt = 0;
+            for (int yy = sy0; yy < sy1; yy++) {
+                const uint8_t* row = kVoidLogoAlpha + (size_t)yy * kVoidLogoW;
+                for (int xx = sx0; xx < sx1; xx++) { sum += row[xx]; cnt++; }
+            }
+            uint32_t a = cnt ? (sum + cnt / 2) / cnt : 0;
+            uint8_t* p = dst + ((size_t)py * dw + px) * 4;
+            p[0] = (uint8_t)a;
+            p[1] = (uint8_t)a;
+            p[2] = (uint8_t)a;
+            p[3] = (uint8_t)a;
+        }
+    }
+    HDC mem = CreateCompatibleDC(dc);
+    if (mem) {
+        HGDIOBJ old = SelectObject(mem, bmp);
+        BLENDFUNCTION bf{ AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+        AlphaBlend(dc, x, y, dw, dh, mem, 0, 0, dw, dh, bf);
+        SelectObject(mem, old);
+        DeleteDC(mem);
+    }
+    DeleteObject(bmp);
+}
+
+static bool rounded_rect_inside(float px, float py, float w, float h, float r) {
+    float cx = w * 0.5f, cy = h * 0.5f;
+    float qx = fabsf(px - cx) - (cx - r);
+    float qy = fabsf(py - cy) - (cy - r);
+    float ax = qx > 0 ? qx : 0, ay = qy > 0 ? qy : 0;
+    float outside = sqrtf(ax * ax + ay * ay);
+    float inside = qx > qy ? qx : qy;
+    if (inside > 0) inside = 0;
+    return outside + inside - r <= 0;
+}
+
+// App icon: rounded black tile with the white brand mark (visible on light and
+// dark taskbars alike).
+static HICON make_logo_icon(int size) {
+    if (size < 8) return nullptr;
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = size;
+    bi.bmiHeader.biHeight = -size;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC sdc = GetDC(nullptr);
+    if (!sdc) return nullptr;
+    HBITMAP color = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, sdc);
+    if (!color || !bits) {
+        if (color) DeleteObject(color);
+        return nullptr;
+    }
+    uint8_t* dst = (uint8_t*)bits;
+    float rad = size * 0.22f;
+    float m = size * 0.18f;
+    float lw = size - 2 * m;
+    float lh = lw * (float)kVoidLogoH / (float)kVoidLogoW;
+    if (lh > size - 2 * m) { lh = size - 2 * m; lw = lh * (float)kVoidLogoW / (float)kVoidLogoH; }
+    float lx = (size - lw) * 0.5f, ly = (size - lh) * 0.5f;
+    for (int y = 0; y < size; y++) {
+        for (int x = 0; x < size; x++) {
+            int cov = 0;
+            for (int sy = 0; sy < 4; sy++) {
+                for (int sx = 0; sx < 4; sx++) {
+                    float fx = x + (sx + 0.5f) / 4.0f, fy = y + (sy + 0.5f) / 4.0f;
+                    if (rounded_rect_inside(fx, fy, (float)size, (float)size, rad)) cov++;
+                }
+            }
+            float covf = cov / 16.0f;
+            float u0 = (x - lx) / lw * kVoidLogoW, u1 = (x + 1 - lx) / lw * kVoidLogoW;
+            float v0 = (y - ly) / lh * kVoidLogoH, v1 = (y + 1 - ly) / lh * kVoidLogoH;
+            int ix0 = (int)floorf(u0), ix1 = (int)ceilf(u1);
+            int iy0 = (int)floorf(v0), iy1 = (int)ceilf(v1);
+            float asum = 0;
+            int an = 0;
+            for (int yy = iy0; yy < iy1; yy++) {
+                if (yy < 0 || yy >= kVoidLogoH) continue;
+                for (int xx = ix0; xx < ix1; xx++) {
+                    if (xx < 0 || xx >= kVoidLogoW) continue;
+                    asum += kVoidLogoAlpha[(size_t)yy * kVoidLogoW + xx];
+                    an++;
+                }
+            }
+            float la = an ? (asum / an) / 255.0f : 0.0f;
+            float r = 10.0f * (1.0f - la) + 255.0f * la;
+            float g = 10.0f * (1.0f - la) + 255.0f * la;
+            float b = 12.0f * (1.0f - la) + 255.0f * la;
+            uint8_t* p = dst + ((size_t)y * size + x) * 4;
+            p[0] = (uint8_t)(b * covf + 0.5f);
+            p[1] = (uint8_t)(g * covf + 0.5f);
+            p[2] = (uint8_t)(r * covf + 0.5f);
+            p[3] = (uint8_t)(255.0f * covf + 0.5f);
+        }
+    }
+    int mask_stride = ((size + 15) / 16) * 2;
+    std::vector<uint8_t> zeros((size_t)mask_stride * size, 0);
+    HBITMAP mask = CreateBitmap(size, size, 1, 1, zeros.data());
+    ICONINFO ii{};
+    ii.fIcon = TRUE;
+    ii.hbmColor = color;
+    ii.hbmMask = mask;
+    HICON icon = CreateIconIndirect(&ii);
+    DeleteObject(color);
+    if (mask) DeleteObject(mask);
+    return icon;
+}
+
+// ── Custom-drawn rounded button ─────────────────────────────────────────────
+
+static int btn_pad(const BtnData* bd) { return MulDiv(kBtnPad, bd ? bd->dpi : 96, 96); }
+
+static RECT btn_visual_rect(HWND hwnd, const BtnData* bd) {
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    int p = btn_pad(bd);
+    RECT vr{ p, p, rc.right - p, rc.bottom - p };
+    return vr;
+}
+
+static void paint_button(HWND hwnd, const BtnData* bd) {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(hwnd, &ps);
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    int W = rc.right, H = rc.bottom;
+    if (W <= 0 || H <= 0) { EndPaint(hwnd, &ps); return; }
+    int dpi = bd ? bd->dpi : 96;
+    int p = btn_pad(bd);
+
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = W;
+    bi.bmiHeader.biHeight = -H;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bmp = mem ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (!mem || !bmp || !bits) {
+        HBRUSH b = CreateSolidBrush(kBgBottom);
+        FillRect(dc, &rc, b);
+        DeleteObject(b);
+        if (bmp) DeleteObject(bmp);
+        if (mem) DeleteDC(mem);
+        EndPaint(hwnd, &ps);
+        return;
+    }
+    HGDIOBJ oldbmp = SelectObject(mem, bmp);
+
+    // Corners show the parent's vertical gradient, so match it row by row.
+    int off_y = 0, parent_h = 1;
+    HWND parent = GetParent(hwnd);
+    if (parent) {
+        RECT prc{};
+        GetClientRect(parent, &prc);
+        parent_h = prc.bottom > 0 ? prc.bottom : 1;
+        POINT org{0, 0};
+        MapWindowPoints(hwnd, parent, &org, 1);
+        off_y = org.y;
+    }
+    uint8_t* px = (uint8_t*)bits;
+    for (int y = 0; y < H; y++) {
+        COLORREF c = gradient_color(off_y + y, parent_h);
+        uint8_t* row = px + (size_t)y * W * 4;
+        for (int x = 0; x < W; x++) {
+            row[x * 4 + 0] = GetBValue(c);
+            row[x * 4 + 1] = GetGValue(c);
+            row[x * 4 + 2] = GetRValue(c);
+            row[x * 4 + 3] = 0;
+        }
+    }
+
+    int vx = p, vy = p, vw = W - 2 * p, vh = H - 2 * p;
+    int radius = MulDiv(10, dpi, 96);
+    bool enabled = IsWindowEnabled(hwnd) != FALSE;
+    bool primary = bd && bd->kind == BTN_KIND_PRIMARY;
+    bool hover = bd && bd->hover;
+    bool pressed = bd && bd->pressed;
+    COLORREF bg, fg, line = 0;
+    bool has_line = false;
+    if (primary) {
+        if (!enabled) { bg = RGB(30, 30, 37); fg = RGB(98, 98, 110); }
+        else if (pressed) { bg = RGB(204, 204, 212); fg = RGB(10, 10, 12); }
+        else if (hover) { bg = RGB(255, 255, 255); fg = RGB(10, 10, 12); }
+        else { bg = RGB(241, 241, 245); fg = RGB(10, 10, 12); }
+    } else {
+        has_line = true;
+        if (!enabled) { bg = RGB(16, 16, 21); fg = RGB(96, 96, 108); line = RGB(30, 30, 38); }
+        else {
+            bg = pressed ? RGB(15, 15, 20) : (hover ? RGB(27, 27, 34) : RGB(21, 21, 27));
+            fg = RGB(224, 224, 232);
+            line = hover ? RGB(60, 60, 73) : RGB(45, 45, 56);
+        }
+    }
+    fill_round_rect(mem, vx, vy, vw, vh, radius, bg);
+    if (has_line) stroke_round_rect(mem, vx, vy, vw, vh, radius, line, MulDiv(1, dpi, 96));
+    if (enabled && bd && bd->focused) {
+        int g = MulDiv(3, dpi, 96);
+        stroke_round_rect(mem, vx - g, vy - g, vw + 2 * g, vh + 2 * g, radius + g, kFocusRing, MulDiv(2, dpi, 96));
+    }
+
+    wchar_t label[64]{};
+    GetWindowTextW(hwnd, label, 64);
+    HFONT font = (bd && bd->font) ? bd->font : (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    HGDIOBJ of = SelectObject(mem, font);
+    SetBkMode(mem, TRANSPARENT);
+    SetTextColor(mem, fg);
+    RECT tr{ vx, vy, vx + vw, vy + vh };
+    DrawTextW(mem, label, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(mem, of);
+
+    BitBlt(dc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldbmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    EndPaint(hwnd, &ps);
+}
+
+static LRESULT CALLBACK btn_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    BtnData* bd = (BtnData*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+    case WM_NCCREATE: {
+        bd = new (std::nothrow) BtnData();
+        if (!bd) return FALSE;
+        bd->kind = (int)(INT_PTR)((CREATESTRUCTW*)lp)->lpCreateParams;
+        UINT dpi = GetDpiForWindow(hwnd);
+        bd->dpi = dpi >= 96 ? (int)dpi : 96;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)bd);
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    case WM_NCDESTROY:
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        delete bd;
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_GETDLGCODE:
+        return DLGC_BUTTON | DLGC_WANTCHARS;
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT && IsWindowEnabled(hwnd)) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+        }
+        break;
+    case WM_SETFONT:
+        if (bd) bd->font = (HFONT)wp;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_SETTEXT: {
+        LRESULT r = DefWindowProcW(hwnd, msg, wp, lp);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return r;
+    }
+    case WM_ENABLE:
+        if (bd) { bd->hover = false; bd->pressed = false; }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_SETFOCUS:
+        if (bd) { bd->focused = true; InvalidateRect(hwnd, nullptr, FALSE); }
+        return 0;
+    case WM_KILLFOCUS:
+        if (bd) { bd->focused = false; bd->pressed = false; InvalidateRect(hwnd, nullptr, FALSE); }
+        return 0;
+    case WM_MOUSEMOVE: {
+        if (!bd || !IsWindowEnabled(hwnd)) break;
+        POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        RECT vr = btn_visual_rect(hwnd, bd);
+        bool over = PtInRect(&vr, pt) != 0;
+        if (over != bd->hover) { bd->hover = over; InvalidateRect(hwnd, nullptr, FALSE); }
+        if (over || bd->pressed) {
+            TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
+            TrackMouseEvent(&tme);
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        if (bd && bd->hover) { bd->hover = false; InvalidateRect(hwnd, nullptr, FALSE); }
+        return 0;
+    case WM_LBUTTONDOWN: {
+        if (!bd || !IsWindowEnabled(hwnd)) return 0;
+        POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        RECT vr = btn_visual_rect(hwnd, bd);
+        if (PtInRect(&vr, pt)) {
+            bd->pressed = true;
+            SetCapture(hwnd);
+            SetFocus(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        if (!bd) return 0;
+        bool was = bd->pressed;
+        if (!was) return 0;
+        bd->pressed = false;
+        if (GetCapture() == hwnd) ReleaseCapture();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        RECT vr = btn_visual_rect(hwnd, bd);
+        if (IsWindowEnabled(hwnd) && PtInRect(&vr, pt)) {
+            SendMessageW(GetParent(hwnd), WM_COMMAND,
+                         MAKEWPARAM(GetDlgCtrlID(hwnd), BN_CLICKED), (LPARAM)hwnd);
+        }
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        if (bd && bd->pressed) { bd->pressed = false; InvalidateRect(hwnd, nullptr, FALSE); }
+        return 0;
+    case WM_KEYDOWN:
+        if (bd && IsWindowEnabled(hwnd) && wp == VK_SPACE) {
+            if (!bd->pressed) { bd->pressed = true; InvalidateRect(hwnd, nullptr, FALSE); }
+            return 0;
+        }
+        break;
+    case WM_KEYUP:
+        if (bd && wp == VK_SPACE) {
+            if (bd->pressed) {
+                bd->pressed = false;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                if (IsWindowEnabled(hwnd)) {
+                    SendMessageW(GetParent(hwnd), WM_COMMAND,
+                                 MAKEWPARAM(GetDlgCtrlID(hwnd), BN_CLICKED), (LPARAM)hwnd);
+                }
+            }
+            return 0;
+        }
+        break;
+    case WM_PAINT:
+        paint_button(hwnd, bd);
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ── License key field (borderless EDIT with placeholder) ────────────────────
+
+static LRESULT CALLBACK act_edit_subproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    ActivationUi* ui = (ActivationUi*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    WNDPROC orig = ui ? ui->edit_orig : nullptr;
+    if (msg == WM_NCDESTROY) {
+        LRESULT r = orig ? CallWindowProcW(orig, hwnd, msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        return r;
+    }
+    if (!orig) return DefWindowProcW(hwnd, msg, wp, lp);
+    LRESULT r = CallWindowProcW(orig, hwnd, msg, wp, lp);
+    if (msg == WM_PAINT && GetWindowTextLengthW(hwnd) == 0) {
+        HDC dc = GetDC(hwnd);
+        if (dc) {
+            HFONT f = (HFONT)SendMessageW(hwnd, WM_GETFONT, 0, 0);
+            HGDIOBJ of = f ? SelectObject(dc, f) : nullptr;
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, kPlaceholder);
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            rc.left += 1;
+            DrawTextW(dc, L"VOID-XXXX-XXXX-XXXX-XXXX", -1, &rc,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            if (of) SelectObject(dc, of);
+            ReleaseDC(hwnd, dc);
+        }
+    }
+    if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == WM_ENABLE)
+        InvalidateRect(hwnd, nullptr, TRUE);
+    return r;
 }
 
 static void ui_set_status(ActivationUi* ui, const std::wstring& text, bool is_error) {
-    if (!ui || !ui->hStatus) return;
+    if (!ui) return;
     ui->status_error = is_error;
-    SetWindowTextW(ui->hStatus, text.c_str());
-    InvalidateRect(ui->hStatus, nullptr, TRUE);
+    ui->status_text = text;
+    if (ui->hwnd) InvalidateRect(ui->hwnd, nullptr, FALSE);
 }
 
 static void ui_update_ok(ActivationUi* ui) {
@@ -210,10 +724,12 @@ static void ui_start_activation(ActivationUi* ui) {
     }
 
     ui->busy = true;
+    SetWindowTextW(ui->hOk, L"Attivazione...");
     ui_set_status(ui, L"Attivazione in corso...", false);
     EnableWindow(ui->hEdit, FALSE);
     EnableWindow(ui->hOk, FALSE);
     EnableWindow(ui->hCancel, FALSE);
+    InvalidateRect(ui->hwnd, nullptr, FALSE);
 }
 
 static void ui_cancel(ActivationUi* ui) {
@@ -238,12 +754,137 @@ static void ui_finish_activation(ActivationUi* ui) {
     log_line("activation failed: stage=%s status=%d network=%d err=%s", ui->result.stage.c_str(),
              ui->result.http_status, ui->result.network ? 1 : 0,
              sanitize_log_text(ui->result.error.c_str()).c_str());
+    SetWindowTextW(ui->hOk, L"Attiva");
     ui_set_status(ui, format_activation_error(ui->result), true);
     EnableWindow(ui->hEdit, TRUE);
     EnableWindow(ui->hCancel, TRUE);
     ui_update_ok(ui);
+    InvalidateRect(ui->hwnd, nullptr, FALSE);
     SetFocus(ui->hEdit);
     SendMessageW(ui->hEdit, EM_SETSEL, 0, -1);
+}
+
+// ── Main dialog painting ────────────────────────────────────────────────────
+
+static void paint_activation(ActivationUi* ui) {
+    HWND hwnd = ui->hwnd;
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(hwnd, &ps);
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    int W = rc.right, H = rc.bottom;
+    if (W <= 0 || H <= 0) { EndPaint(hwnd, &ps); return; }
+    auto S = [ui](int v) { return MulDiv(v, ui->dpi, 96); };
+
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = W;
+    bi.bmiHeader.biHeight = -H;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bmp = mem ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (!mem || !bmp || !bits) {
+        HBRUSH b = CreateSolidBrush(kBgBottom);
+        FillRect(dc, &rc, b);
+        DeleteObject(b);
+        if (bmp) DeleteObject(bmp);
+        if (mem) DeleteDC(mem);
+        EndPaint(hwnd, &ps);
+        return;
+    }
+    HGDIOBJ oldbmp = SelectObject(mem, bmp);
+
+    uint8_t* px = (uint8_t*)bits;
+    for (int y = 0; y < H; y++) {
+        COLORREF c = gradient_color(y, H);
+        uint8_t* row = px + (size_t)y * W * 4;
+        for (int x = 0; x < W; x++) {
+            row[x * 4 + 0] = GetBValue(c);
+            row[x * 4 + 1] = GetGValue(c);
+            row[x * 4 + 2] = GetRValue(c);
+            row[x * 4 + 3] = 0;
+        }
+    }
+
+    // Window outline
+    stroke_round_rect(mem, 0, 0, W, H, S(14), kBorderCol, 1);
+
+    // Header: brand mark, wordmark, tagline, close button
+    draw_logo_alpha(mem, S(36), S(30), S(54), S(52));
+    draw_tracked_text(mem, ui->hWord, kTextCol, S(106), S(27), L"VOID", S(3));
+    draw_tracked_text(mem, ui->hTag, kTextTag, S(107), S(60), L"ATTIVAZIONE", S(2));
+
+    {
+        int cx = (ui->close_rc.left + ui->close_rc.right) / 2;
+        int cy = (ui->close_rc.top + ui->close_rc.bottom) / 2;
+        if (ui->close_hover && !ui->busy) fill_circle(mem, cx, cy, S(15), RGB(27, 27, 34));
+        COLORREF xc = ui->busy ? RGB(64, 64, 76) : (ui->close_hover ? kTextCol : RGB(142, 142, 156));
+        int d = S(5);
+        HPEN pen = CreatePen(PS_SOLID, S(2), xc);
+        HGDIOBJ op = SelectObject(mem, pen);
+        MoveToEx(mem, cx - d, cy - d, nullptr);
+        LineTo(mem, cx + d + 1, cy + d + 1);
+        MoveToEx(mem, cx + d, cy - d, nullptr);
+        LineTo(mem, cx - d - 1, cy + d + 1);
+        SelectObject(mem, op);
+        DeleteObject(pen);
+    }
+
+    // Copy
+    draw_text_line(mem, ui->hHeading, kTextCol, S(36), S(112), L"Attiva Void su questo PC");
+    draw_text_line(mem, ui->hBody, kTextDim, S(36), S(157),
+                   L"Inserisci la tua license key per attivare Void su questo PC.");
+    draw_text_line(mem, ui->hBody, kTextDim, S(36), S(178),
+                   L"Verrà salvata sulla chiavetta Void e non ti verrà più chiesta.");
+
+    // License key label + field
+    draw_tracked_text(mem, ui->hLabel, kTextLabel, S(36), S(228), L"LICENSE KEY", S(2));
+    int fx = S(36), fy = S(250), fw = S(448), fh = S(48);
+    fill_round_rect(mem, fx, fy, fw, fh, S(10), kFieldBg);
+    bool focus = ui->edit_focused && !ui->busy;
+    stroke_round_rect(mem, fx, fy, fw, fh, S(10), focus ? kFieldFocus : kFieldLine, S(1));
+
+    // Inline status / error
+    if (!ui->status_text.empty()) {
+        if (ui->status_error) {
+            int cx = S(44), cy = S(321), r = S(8);
+            fill_circle(mem, cx, cy, r, kErrDot);
+            HGDIOBJ ofb = SelectObject(mem, ui->hBang);
+            SetBkMode(mem, TRANSPARENT);
+            SetTextColor(mem, RGB(255, 255, 255));
+            RECT brc{ cx - r, cy - r, cx + r + 1, cy + r + 1 };
+            DrawTextW(mem, L"!", 1, &brc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(mem, ofb);
+
+            HGDIOBJ of = SelectObject(mem, ui->hStatus);
+            SetBkMode(mem, TRANSPARENT);
+            SetTextColor(mem, kErrCol);
+            RECT tr{ S(60), S(310), S(36 + 448), S(310 + 42) };
+            DrawTextW(mem, ui->status_text.c_str(), (int)ui->status_text.size(), &tr,
+                      DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+            SelectObject(mem, of);
+        } else {
+            HGDIOBJ of = SelectObject(mem, ui->hStatus);
+            SetBkMode(mem, TRANSPARENT);
+            SetTextColor(mem, RGB(170, 170, 182));
+            RECT tr{ S(36), S(310), S(36 + 448), S(310 + 42) };
+            DrawTextW(mem, ui->status_text.c_str(), (int)ui->status_text.size(), &tr,
+                      DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+            SelectObject(mem, of);
+        }
+    }
+
+    // Footer
+    draw_text_line(mem, ui->hFooter, kTextFaint, S(36), S(424), L"voidcheat.xyz");
+
+    BitBlt(dc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldbmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    EndPaint(hwnd, &ps);
 }
 
 static LRESULT CALLBACK act_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -260,59 +901,138 @@ static LRESULT CALLBACK act_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CREATE: {
         if (!ui) return -1;
         HINSTANCE hi = ((CREATESTRUCTW*)lp)->hInstance;
-        auto mk = [&](DWORD exStyle, const wchar_t* cls, const wchar_t* text, DWORD style,
-                      int x, int y, int w, int h, int id, HFONT font) -> HWND {
-            HWND c = CreateWindowExW(exStyle, cls, text, style, x, y, w, h, hwnd,
-                                     (HMENU)(INT_PTR)id, hi, nullptr);
-            if (c && font) SendMessageW(c, WM_SETFONT, (WPARAM)font, FALSE);
-            return c;
-        };
-        HWND hTitle = mk(0, L"STATIC", L"Attiva Void su questo PC",
-                         WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
-                         22, 18, 456, 28, 0, ui->hTitleFont);
-        HWND hBody = mk(0, L"STATIC",
-                        L"Inserisci la tua license key. Verrà salvata sulla chiavetta\nVoid e non ti verrà più chiesta.",
-                        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
-                        22, 52, 456, 46, 0, ui->hFont);
-        HWND hLabel = mk(0, L"STATIC", L"License key",
-                         WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
-                         22, 104, 456, 18, 0, ui->hFont);
-        ui->hEdit = mk(WS_EX_CLIENTEDGE, L"EDIT", L"",
-                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                       22, 123, 456, 26, IDC_ACT_EDIT, ui->hFont);
-        ui->hStatus = mk(0, L"STATIC", L"",
-                         WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
-                         22, 156, 456, 46, IDC_ACT_STATUS, ui->hFont);
-        ui->hOk = mk(0, L"BUTTON", L"Attiva",
-                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                     258, 216, 110, 30, IDC_ACT_OK, ui->hFont);
-        ui->hCancel = mk(0, L"BUTTON", L"Annulla",
-                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                         378, 216, 100, 30, IDC_ACT_CANCEL, ui->hFont);
-        if (!hTitle || !hBody || !hLabel || !ui->hEdit || !ui->hStatus || !ui->hOk || !ui->hCancel)
-            return -1;
+        auto S = [ui](int v) { return MulDiv(v, ui->dpi, 96); };
+        int W = S(kActW);
+        ui->close_rc.left = W - S(36 + 30);
+        ui->close_rc.top = S(28);
+        ui->close_rc.right = W - S(36);
+        ui->close_rc.bottom = S(58);
+
+        int fieldY = S(250), fieldH = S(48), editH = S(22);
+        int editX = S(52), editY = fieldY + (fieldH - editH) / 2, editW = S(416);
+        ui->hEdit = CreateWindowExW(0, L"EDIT", L"",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_LEFT | ES_AUTOHSCROLL,
+                                    editX, editY, editW, editH, hwnd,
+                                    (HMENU)(INT_PTR)IDC_ACT_EDIT, hi, nullptr);
+        if (!ui->hEdit) return -1;
+        SendMessageW(ui->hEdit, WM_SETFONT, (WPARAM)ui->hEditFont, FALSE);
         SendMessageW(ui->hEdit, EM_SETLIMITTEXT, 512, 0);
+        SendMessageW(ui->hEdit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
+        ui->edit_orig = (WNDPROC)SetWindowLongPtrW(ui->hEdit, GWLP_WNDPROC, (LONG_PTR)act_edit_subproc);
+        SetWindowLongPtrW(ui->hEdit, GWLP_USERDATA, (LONG_PTR)ui);
+
+        auto mkbtn = [&](int id, const wchar_t* text, int kind, int lx, int ly, int lw, int lh) -> HWND {
+            int pad = S(kBtnPad);
+            HWND b = CreateWindowExW(0, kBtnClass, text, WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                     S(lx) - pad, S(ly) - pad, S(lw) + pad * 2, S(lh) + pad * 2,
+                                     hwnd, (HMENU)(INT_PTR)id, hi, (LPVOID)(INT_PTR)kind);
+            if (b) SendMessageW(b, WM_SETFONT, (WPARAM)ui->hBtn, FALSE);
+            return b;
+        };
+        ui->hCancel = mkbtn(IDC_ACT_CANCEL, L"Annulla", BTN_KIND_SECONDARY, 234, 372, 110, 42);
+        ui->hOk = mkbtn(IDC_ACT_OK, L"Attiva", BTN_KIND_PRIMARY, 356, 372, 128, 42);
+        if (!ui->hOk || !ui->hCancel) return -1;
+        if (ui->hIconBig) SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)ui->hIconBig);
+        if (ui->hIconSmall) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)ui->hIconSmall);
         ui_update_ok(ui);
         return 0;
     }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+        if (ui) paint_activation(ui);
+        return 0;
+    case WM_CTLCOLOREDIT:
     case WM_CTLCOLORSTATIC: {
         HDC hdc = (HDC)wp;
-        if (ui) {
-            SetBkMode(hdc, TRANSPARENT);
-            if ((HWND)lp == ui->hStatus)
-                SetTextColor(hdc, ui->status_error ? RGB(185, 28, 28) : RGB(60, 70, 85));
-            else
-                SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
+        if (ui && (HWND)lp == ui->hEdit) {
+            SetBkMode(hdc, OPAQUE);
+            SetBkColor(hdc, kFieldBg);
+            SetTextColor(hdc, ui->busy ? RGB(150, 150, 162) : RGB(242, 242, 246));
+            return (LRESULT)ui->hFieldBrush;
         }
-        return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+        break;
     }
+    case WM_NCHITTEST: {
+        POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        ScreenToClient(hwnd, &pt);
+        if (ui && PtInRect(&ui->close_rc, pt)) return HTCLIENT;
+        int drag_h = MulDiv(96, ui ? ui->dpi : 96, 96);
+        if (pt.y < drag_h) return HTCAPTION;
+        return HTCLIENT;
+    }
+    case WM_NCLBUTTONDBLCLK:
+        return 0;
+    case WM_SETCURSOR:
+        if (ui && (HWND)wp == hwnd && LOWORD(lp) == HTCLIENT && !ui->busy) {
+            POINT pt{};
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            if (PtInRect(&ui->close_rc, pt)) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            }
+        }
+        break;
+    case WM_MOUSEMOVE: {
+        if (!ui) break;
+        POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        bool over = !ui->busy && PtInRect(&ui->close_rc, pt) != 0;
+        if (over != ui->close_hover) {
+            ui->close_hover = over;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        if (over || ui->close_pressed) {
+            TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
+            TrackMouseEvent(&tme);
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        if (ui && ui->close_hover) {
+            ui->close_hover = false;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_LBUTTONDOWN: {
+        if (!ui || ui->busy) return 0;
+        POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        if (PtInRect(&ui->close_rc, pt)) {
+            ui->close_pressed = true;
+            SetCapture(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        if (!ui || !ui->close_pressed) return 0;
+        ui->close_pressed = false;
+        if (GetCapture() == hwnd) ReleaseCapture();
+        POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        InvalidateRect(hwnd, nullptr, FALSE);
+        if (!ui->busy && PtInRect(&ui->close_rc, pt)) ui_cancel(ui);
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        if (ui && ui->close_pressed) {
+            ui->close_pressed = false;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
     case WM_COMMAND: {
         if (!ui) break;
         int id = LOWORD(wp);
         int code = HIWORD(wp);
-        if (id == IDC_ACT_EDIT && code == EN_CHANGE) {
-            ui_update_ok(ui);
-            return 0;
+        if (id == IDC_ACT_EDIT) {
+            if (code == EN_CHANGE) {
+                ui_update_ok(ui);
+                return 0;
+            }
+            if (code == EN_SETFOCUS || code == EN_KILLFOCUS) {
+                ui->edit_focused = (code == EN_SETFOCUS);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
         }
         if (id == IDC_ACT_OK || id == IDOK) {
             ui_start_activation(ui);
@@ -349,35 +1069,113 @@ static LRESULT CALLBACK act_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+static void enable_dpi_awareness() {
+    typedef BOOL (WINAPI *SetDpiAwarenessFn)(DPI_AWARENESS_CONTEXT);
+    HMODULE u = GetModuleHandleW(L"user32.dll");
+    auto fn = u ? (SetDpiAwarenessFn)GetProcAddress(u, "SetProcessDpiAwarenessContext") : nullptr;
+    if (fn && fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) return;
+    SetProcessDPIAware();
+}
+
+static bool os_is_win11() {
+    typedef struct { ULONG size; ULONG major; ULONG minor; ULONG build; ULONG platform; WCHAR csd[128]; } OsVer;
+    typedef LONG (WINAPI *RtlGetVersionFn)(OsVer*);
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    auto fn = nt ? (RtlGetVersionFn)GetProcAddress(nt, "RtlGetVersion") : nullptr;
+    OsVer vi{};
+    vi.size = sizeof(vi);
+    if (fn && fn(&vi) == 0) return vi.major >= 10 && vi.build >= 22000;
+    return false;
+}
+
+static void apply_window_corners(HWND hwnd, int w, int h, int radius) {
+    if (os_is_win11()) {
+        typedef HRESULT (WINAPI *DwmSetWindowAttributeFn)(HWND, DWORD, LPCVOID, DWORD);
+        HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+        if (dwm) {
+            auto fn = (DwmSetWindowAttributeFn)GetProcAddress(dwm, "DwmSetWindowAttribute");
+            DWORD pref = 2; // DWMWCP_ROUND
+            if (fn) fn(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &pref, sizeof(pref));
+            FreeLibrary(dwm);
+        }
+        return;
+    }
+    HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
+    if (rgn) SetWindowRgn(hwnd, rgn, TRUE);
+}
+
 static StagePromptResult prompt_license_activation(const ApiUrl& api, const std::string& hwid) {
     StagePromptResult out;
+    enable_dpi_awareness();
     HINSTANCE hi = GetModuleHandleW(nullptr);
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof(wc);
-    wc.style = CS_HREDRAW | CS_VREDRAW;
-    wc.lpfnWndProc = act_wndproc;
-    wc.hInstance = hi;
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-    wc.lpszClassName = kActClass;
-    ATOM atom = RegisterClassExW(&wc);
-    if (!atom && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+    ActivationUi ui;
+    ui.api = &api;
+    ui.hwid = &hwid;
+    UINT sysdpi = GetDpiForSystem();
+    ui.dpi = sysdpi >= 96 ? (int)sysdpi : 96;
+    auto S = [&ui](int v) { return MulDiv(v, ui.dpi, 96); };
+
+    ui.hHeading = make_px_font(S(23), FW_SEMIBOLD);
+    ui.hBody = make_px_font(S(14), FW_NORMAL);
+    ui.hLabel = make_px_font(S(10), FW_SEMIBOLD);
+    ui.hEditFont = make_px_font(S(15), FW_NORMAL);
+    ui.hWord = make_px_font(S(22), FW_SEMIBOLD);
+    ui.hTag = make_px_font(S(10), FW_SEMIBOLD);
+    ui.hBtn = make_px_font(S(14), FW_SEMIBOLD);
+    ui.hFooter = make_px_font(S(11), FW_NORMAL);
+    ui.hStatus = make_px_font(S(13), FW_NORMAL);
+    ui.hBang = make_px_font(S(11), FW_BOLD);
+    ui.hFieldBrush = CreateSolidBrush(kFieldBg);
+    ui.hIconBig = make_logo_icon(S(48));
+    ui.hIconSmall = make_logo_icon(S(16));
+
+    auto cleanup = [&]() {
+        HFONT fonts[] = { ui.hHeading, ui.hBody, ui.hLabel, ui.hEditFont, ui.hWord,
+                          ui.hTag, ui.hBtn, ui.hFooter, ui.hStatus, ui.hBang };
+        for (HFONT f : fonts) if (f) DeleteObject(f);
+        if (ui.hFieldBrush) DeleteObject(ui.hFieldBrush);
+        if (ui.hIconBig) DestroyIcon(ui.hIconBig);
+        if (ui.hIconSmall) DestroyIcon(ui.hIconSmall);
+    };
+    if (!ui.hHeading || !ui.hBody || !ui.hLabel || !ui.hEditFont || !ui.hWord || !ui.hTag ||
+        !ui.hBtn || !ui.hFooter || !ui.hStatus || !ui.hBang || !ui.hFieldBrush) {
+        cleanup();
         out.ui_error = true;
         return out;
     }
 
-    ActivationUi ui;
-    ui.api = &api;
-    ui.hwid = &hwid;
-    ui.hFont = make_ui_font(1, 1, 0);
-    ui.hTitleFont = make_ui_font(3, 2, FW_SEMIBOLD);
+    WNDCLASSEXW wb{};
+    wb.cbSize = sizeof(wb);
+    wb.lpfnWndProc = btn_wndproc;
+    wb.hInstance = hi;
+    wb.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wb.lpszClassName = kBtnClass;
+    if (!RegisterClassExW(&wb) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        cleanup();
+        out.ui_error = true;
+        return out;
+    }
 
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW;
+    wc.lpfnWndProc = act_wndproc;
+    wc.hInstance = hi;
+    wc.hIcon = ui.hIconBig;
+    wc.hIconSm = ui.hIconSmall;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = kActClass;
+    ATOM atom = RegisterClassExW(&wc);
+    if (!atom && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        UnregisterClassW(kBtnClass, hi);
+        cleanup();
+        out.ui_error = true;
+        return out;
+    }
+
+    int W = S(kActW), H = S(kActH);
+    DWORD style = WS_POPUP | WS_SYSMENU | WS_CLIPCHILDREN;
     DWORD exStyle = WS_EX_TOPMOST | WS_EX_APPWINDOW;
-    RECT rc{0, 0, 500, 268};
-    AdjustWindowRectEx(&rc, style, FALSE, exStyle);
-    int ww = rc.right - rc.left, wh = rc.bottom - rc.top;
     RECT wa{};
     if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0)) {
         wa.left = 0;
@@ -385,14 +1183,15 @@ static StagePromptResult prompt_license_activation(const ApiUrl& api, const std:
         wa.right = GetSystemMetrics(SM_CXSCREEN);
         wa.bottom = GetSystemMetrics(SM_CYSCREEN);
     }
-    int x = wa.left + ((wa.right - wa.left) - ww) / 2;
-    int y = wa.top + ((wa.bottom - wa.top) - wh) / 2;
+    int x = wa.left + ((wa.right - wa.left) - W) / 2;
+    int y = wa.top + ((wa.bottom - wa.top) - H) / 2;
 
-    HWND hwnd = CreateWindowExW(exStyle, kActClass, L"Void - Attivazione", style, x, y, ww, wh,
+    HWND hwnd = CreateWindowExW(exStyle, kActClass, L"Void - Attivazione", style, x, y, W, H,
                                 nullptr, nullptr, hi, &ui);
     if (!hwnd) {
         out.ui_error = true;
     } else {
+        apply_window_corners(hwnd, W, H, S(14));
         ShowWindow(hwnd, SW_SHOWNORMAL);
         UpdateWindow(hwnd);
         SetForegroundWindow(hwnd);
@@ -435,9 +1234,9 @@ static StagePromptResult prompt_license_activation(const ApiUrl& api, const std:
         if (IsWindow(hwnd)) DestroyWindow(hwnd);
     }
 
-    if (ui.hFont) DeleteObject(ui.hFont);
-    if (ui.hTitleFont) DeleteObject(ui.hTitleFont);
     if (atom) UnregisterClassW(kActClass, hi);
+    UnregisterClassW(kBtnClass, hi);
+    cleanup();
     return out;
 }
 
