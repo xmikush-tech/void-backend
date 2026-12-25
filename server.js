@@ -741,8 +741,8 @@ app.post('/api/admin/create-user', adminMiddleware, (req, res) => {
 app.post('/api/admin/set-password/:id', adminMiddleware, (req, res) => {
   const id = parseInt(req.params.id);
   const { password } = req.body || {};
-  if (typeof password !== 'string' || password.length < 4 || password.length > 128) {
-    return res.status(400).json({ error: 'Password must be 4-128 characters' });
+  if (typeof password !== 'string' || password.length < 3 || password.length > 128) {
+    return res.status(400).json({ error: 'Password must be 3-128 characters' });
   }
   const user = stmts.findById.get(id);
   if (!user) return res.status(404).json({ error: 'User not found' });
