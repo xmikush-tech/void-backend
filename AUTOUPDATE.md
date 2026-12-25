@@ -80,7 +80,7 @@ D:\void_uefi\build\encrypt_tool.exe backend\build\void_stage.exe dist\client_sta
 
 Variabili già esistenti (da confermare):
 
-- `ADMIN_PASSWORD` → è anche la chiave admin (`x-admin-key`) usata da `publish-release.ps1` e dal gate della dashboard
+- `ADMIN_PASSWORD` → è anche la chiave admin (`x-admin-key`) usata da `publish-release.ps1` e dal gate della dashboard. Può essere cambiata a runtime con `POST /api/admin/change-key` (`{ "new_key": "..." }`): l'hash scrypt viene salvato nella tabella `settings` e da quel momento ha precedenza sulla variabile d'ambiente
 - `JWT_SECRET` → firma i token loader e i device token
 - volume persistente su `/data` (il DB usa già `DB_DIR=/data` su Railway)
 - `RAILWAY_ENVIRONMENT` è impostata da Railway: `DB_DIR` diventa `/data`, quindi i blob finiscono in `/data/releases` (persistono ai redeploy)
@@ -267,6 +267,7 @@ Endpoint:
 | `POST` | `/api/loader/auth` | pubblica | login loader (license key o username/password); associa l'HWID all'utente |
 | `POST` | `/api/loader/device-token` | Bearer sessione loader | emette device token HWID-bound |
 | `GET` | `/api/admin/users` | `x-admin-key` | elenco utenti con `hwid` (usato anche dal gate dashboard) |
+| `POST` | `/api/admin/change-key` | `x-admin-key` | cambia la chiave admin/CEO (hash scrypt in `settings`, override di `ADMIN_PASSWORD`) |
 | `GET` | `/api/admin/releases` | `x-admin-key` | elenco release |
 | `POST` | `/api/admin/releases` | `x-admin-key` | crea bozza |
 | `PUT` | `/api/admin/releases/:version/blob` | `x-admin-key` | carica blob vcrypt |

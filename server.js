@@ -14,7 +14,8 @@ const querystring = require('querystring');
 const {
   DB_DIR, db, createUser, authenticate, setPassword, bindHwid, resetHwid,
   renewSubscription, checkExpired, logAuth,
-  stmts, daysLeft, generateKey, calcExpiry
+  stmts, daysLeft, generateKey, calcExpiry,
+  verifyPasswordHash, getAdminKeyHash, setAdminKey
 } = require('./db');
 
 const app = express();
@@ -60,8 +61,10 @@ function authMiddleware(req, res, next) {
 }
 
 function adminMiddleware(req, res, next) {
-  const key = req.headers['x-admin-key'];
-  if (key !== ADMIN_PASS) return res.status(403).json({ error: 'Forbidden' });
+  const key = typeof req.headers['x-admin-key'] === 'string' ? req.headers['x-admin-key'] : '';
+  const overrideHash = getAdminKeyHash();
+  const ok = overrideHash ? verifyPasswordHash(key, overrideHash) : key === ADMIN_PASS;
+  if (!ok) return res.status(403).json({ error: 'Forbidden' });
   next();
 }
 
@@ -750,6 +753,18 @@ app.post('/api/admin/set-password/:id', adminMiddleware, (req, res) => {
   if (result.error) return res.status(400).json(result);
   console.log(`[ADMIN] Password updated for user ${user.username} (ID ${id})`);
   res.json({ ok: true, id, username: user.username });
+});
+
+// Change the admin/CEO panel key (stored hashed in DB, overrides ADMIN_PASSWORD env)
+app.post('/api/admin/change-key', adminMiddleware, (req, res) => {
+  const { new_key } = req.body || {};
+  if (typeof new_key !== 'string' || new_key.length < 6 || new_key.length > 128) {
+    return res.status(400).json({ error: 'Key must be 6-128 characters' });
+  }
+  const result = setAdminKey(new_key);
+  if (result.error) return res.status(400).json(result);
+  console.log('[ADMIN] Admin key updated');
+  res.json({ ok: true });
 });
 
 // Update user expiry date from CEO panel

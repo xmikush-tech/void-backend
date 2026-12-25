@@ -76,6 +76,12 @@ db.exec(`
     created_at    TEXT    DEFAULT (datetime('now')),
     published_at  TEXT    DEFAULT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS settings (
+    key           TEXT PRIMARY KEY,
+    value         TEXT    NOT NULL,
+    updated_at    TEXT    DEFAULT (datetime('now'))
+  );
 `);
 
 // ─── PREPARED STATEMENTS ───
@@ -220,6 +226,26 @@ function hashPassword(password) {
   return salt + ':' + crypto.scryptSync(password, salt, 64).toString('hex');
 }
 
+function verifyPasswordHash(password, stored) {
+  const parts = String(stored || '').split(':');
+  if (parts.length !== 2) return false;
+  const [salt, hash] = parts;
+  const computed = crypto.scryptSync(String(password), salt, 64).toString('hex');
+  if (hash.length !== computed.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(hash, 'hex'), Buffer.from(computed, 'hex'));
+}
+
+function getAdminKeyHash() {
+  const row = db.prepare(`SELECT value FROM settings WHERE key = 'admin_key_hash'`).get();
+  return row ? row.value : null;
+}
+
+function setAdminKey(password) {
+  db.prepare(`INSERT INTO settings (key, value, updated_at) VALUES ('admin_key_hash', ?, datetime('now'))
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`).run(hashPassword(password));
+  return { ok: true };
+}
+
 function createUser({ username, email, password, plan, expires_at: customExpiry }) {
   const password_hash = hashPassword(password);
   const license_key = generateKey();
@@ -283,6 +309,7 @@ function logAuth(userId, ip, hwid, action, success = true) {
 
 module.exports = {
   DB_DIR, db, stmts, generateKey, calcExpiry, daysLeft, hashPassword,
+  verifyPasswordHash, getAdminKeyHash, setAdminKey,
   createUser, authenticate, setPassword, bindHwid, resetHwid,
   renewSubscription, checkExpired, logAuth
 };
