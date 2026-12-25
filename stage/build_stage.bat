@@ -20,14 +20,14 @@ cd /d "%~dp0.."
 if not exist "build" mkdir build
 
 echo [1/2] Building build\void_stage.exe ...
-cl /nologo /O2 /MT /EHsc /W3 /Fo"build\void_stage.obj" /Fe"build\void_stage.exe" stage\void_stage.cpp
+cl /nologo /O2 /MT /EHsc /W3 /utf-8 /Fo"build\void_stage.obj" /Fe"build\void_stage.exe" stage\void_stage.cpp
 if errorlevel 1 (
     echo [-] void_stage.exe build FAILED
     exit /b 1
 )
 
 echo [2/2] Building build\void_activate.exe ...
-cl /nologo /O2 /MT /EHsc /W3 /DVOID_ACTIVATE_TOOL /Fo"build\void_activate.obj" /Fe"build\void_activate.exe" stage\void_activate.cpp
+cl /nologo /O2 /MT /EHsc /W3 /utf-8 /DVOID_ACTIVATE_TOOL /Fo"build\void_activate.obj" /Fe"build\void_activate.exe" stage\void_activate.cpp
 if errorlevel 1 (
     echo [-] void_activate.exe build FAILED
     exit /b 1

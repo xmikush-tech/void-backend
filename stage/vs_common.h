@@ -43,6 +43,7 @@
 #include <iostream>
 
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "crypt32.lib")
@@ -50,13 +51,16 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "advapi32.lib")
 
-static const wchar_t* const kStageVersion   = L"1.0.0";
+static const wchar_t* const kStageVersion   = L"1.0.1";
 static const wchar_t* const kDefaultApiBase = L"https://void-backend-production-ec7c.up.railway.app";
-static const wchar_t* const kDataDir        = L"C:\\ProgramData\\Void";
-static const wchar_t* const kTokenFile      = L"C:\\ProgramData\\Void\\device.dat";
-static const wchar_t* const kCacheDir       = L"C:\\ProgramData\\Void\\cache";
-static const wchar_t* const kCacheStateFile = L"C:\\ProgramData\\Void\\cache\\state.txt";
-static const wchar_t* const kStageLogFile   = L"C:\\ProgramData\\Void\\stage.log";
+#ifndef VOID_DATA_DIR
+#define VOID_DATA_DIR L"C:\\ProgramData\\Void"
+#endif
+static const wchar_t* const kDataDir        = VOID_DATA_DIR;
+static const wchar_t* const kTokenFile      = VOID_DATA_DIR L"\\device.dat";
+static const wchar_t* const kCacheDir       = VOID_DATA_DIR L"\\cache";
+static const wchar_t* const kCacheStateFile = VOID_DATA_DIR L"\\cache\\state.txt";
+static const wchar_t* const kStageLogFile   = VOID_DATA_DIR L"\\stage.log";
 static const size_t kMaxPayloadBytes        = 128u * 1024u * 1024u;
 static const size_t kMaxHttpBodyBytes       = 140u * 1024u * 1024u;
 

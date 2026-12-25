@@ -17,6 +17,8 @@
 //  Test flags: --api <url>  --no-ui
 // ============================================================================
 #include "vs_stage.h"
+#include <process.h>
+#include <new>
 
 #pragma comment(linker, "/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup")
 
@@ -29,6 +31,411 @@ static int stage_fail(int code, const std::wstring& body) {
                     MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
     }
     return code;
+}
+
+// ── First-run activation dialog (license key -> device.dat) ─────────────────
+
+static const wchar_t* const kActClass = L"VoidStageActivation";
+static const UINT WM_APP_ACT_DONE = WM_APP + 101;
+
+enum {
+    IDC_ACT_EDIT = 2001,
+    IDC_ACT_OK = 2002,
+    IDC_ACT_CANCEL = 2003,
+    IDC_ACT_STATUS = 2004,
+};
+
+struct ActivationJob {
+    ApiUrl api;
+    std::string hwid;
+    std::wstring license;
+    ActivationResult result;
+    HWND hwnd = nullptr;
+};
+
+struct ActivationUi {
+    HWND hwnd = nullptr;
+    HWND hEdit = nullptr;
+    HWND hOk = nullptr;
+    HWND hCancel = nullptr;
+    HWND hStatus = nullptr;
+    HFONT hFont = nullptr;
+    HFONT hTitleFont = nullptr;
+    const ApiUrl* api = nullptr;
+    const std::string* hwid = nullptr;
+    bool busy = false;
+    bool activated = false;
+    bool cancelled = false;
+    bool status_error = false;
+    bool window_destroyed = false;
+    HANDLE hThread = nullptr;
+    ActivationJob* job = nullptr;
+    ActivationResult result;
+};
+
+struct StagePromptResult {
+    bool activated = false;
+    bool cancelled = false;
+    bool ui_error = false;
+    DeviceToken dt;
+    std::string plan;
+};
+
+static std::wstring format_activation_error(const ActivationResult& ar) {
+    if (ar.stage == "input") return L"Inserisci la tua license key.";
+    if (ar.stage == "save") return L"Impossibile salvare l'attivazione su questo PC.\nContatta il supporto.";
+    if (ar.network) return L"Impossibile contattare il server Void.\nControlla la connessione e riprova.";
+    std::string e = to_lower_ascii(ar.error);
+    if (e.find("invalid license") != std::string::npos)
+        return L"License key non valida.\nControlla di averla inserita correttamente.";
+    if (e.find("hwid mismatch") != std::string::npos)
+        return L"Questa license key è già attivata su un altro PC.\nContatta il supporto per il reset HWID.";
+    if (e.find("expired") != std::string::npos)
+        return L"La licenza è scaduta.\nRinnova per continuare a usare Void.";
+    if (e.find("no active license") != std::string::npos)
+        return L"Nessuna licenza attiva su questo account.";
+    if (e.find("account") != std::string::npos)
+        return L"Account non attivo o sospeso.\nContatta il supporto.";
+    wchar_t buf[160];
+    if (ar.http_status > 0) {
+        swprintf(buf, 160, L"Attivazione non riuscita (HTTP %d).\nRiprova tra qualche minuto o contatta il supporto.",
+                 ar.http_status);
+    } else {
+        swprintf(buf, 160, L"Attivazione non riuscita.\nRiprova tra qualche minuto o contatta il supporto.");
+    }
+    return buf;
+}
+
+static HFONT make_ui_font(int num, int den, LONG weight) {
+    NONCLIENTMETRICSW ncm{};
+    ncm.cbSize = sizeof(ncm);
+    LOGFONTW lf{};
+    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0)) {
+        lf = ncm.lfMessageFont;
+    } else {
+        lf.lfHeight = -12;
+        lf.lfWeight = FW_NORMAL;
+        lf.lfCharSet = DEFAULT_CHARSET;
+        wcscpy_s(lf.lfFaceName, L"Segoe UI");
+    }
+    if (num != den && lf.lfHeight != 0) lf.lfHeight = (lf.lfHeight * num) / den;
+    if (weight) lf.lfWeight = weight;
+    return CreateFontIndirectW(&lf);
+}
+
+static void ui_set_status(ActivationUi* ui, const std::wstring& text, bool is_error) {
+    if (!ui || !ui->hStatus) return;
+    ui->status_error = is_error;
+    SetWindowTextW(ui->hStatus, text.c_str());
+    InvalidateRect(ui->hStatus, nullptr, TRUE);
+}
+
+static void ui_update_ok(ActivationUi* ui) {
+    if (!ui || !ui->hOk || !ui->hEdit) return;
+    BOOL enable = (!ui->busy && GetWindowTextLengthW(ui->hEdit) > 0) ? TRUE : FALSE;
+    EnableWindow(ui->hOk, enable);
+}
+
+static unsigned __stdcall activation_worker(void* param) {
+    ActivationJob* job = (ActivationJob*)param;
+    std::string lic = to_utf8(job->license);
+    ActivationResult res = activate_with_license(job->api, job->hwid, lic);
+    wipe_string(lic);
+    job->result = std::move(res);
+    PostMessageW(job->hwnd, WM_APP_ACT_DONE, 0, 0);
+    return 0;
+}
+
+static void ui_free_job(ActivationJob* job) {
+    if (!job) return;
+    wipe_wstring(job->license);
+    wipe_string(job->result.error);
+    wipe_string(job->result.plan);
+    wipe_string(job->result.dt.token);
+    wipe_string(job->result.dt.hwid);
+    wipe_string(job->result.dt.username);
+    delete job;
+}
+
+static ActivationJob* ui_join_job(ActivationUi* ui) {
+    if (ui->hThread) {
+        WaitForSingleObject(ui->hThread, INFINITE);
+        CloseHandle(ui->hThread);
+        ui->hThread = nullptr;
+    }
+    ActivationJob* job = ui->job;
+    ui->job = nullptr;
+    return job;
+}
+
+static void ui_start_activation(ActivationUi* ui) {
+    if (!ui || ui->busy || !ui->hwnd || !ui->hEdit) return;
+    int len = GetWindowTextLengthW(ui->hEdit);
+    std::wstring raw;
+    if (len > 0) {
+        raw.resize((size_t)len + 1);
+        int got = GetWindowTextW(ui->hEdit, &raw[0], len + 1);
+        raw.resize(got > 0 ? (size_t)got : 0);
+    }
+    std::wstring lic = trim_ws_w(raw);
+    wipe_wstring(raw);
+    if (lic.empty()) {
+        ui_set_status(ui, L"Inserisci la tua license key.", true);
+        SetFocus(ui->hEdit);
+        return;
+    }
+
+    ActivationJob* job = new (std::nothrow) ActivationJob();
+    if (!job) {
+        wipe_wstring(lic);
+        ui_set_status(ui, L"Memoria insufficiente. Riprova.", true);
+        return;
+    }
+    if (ui->api) job->api = *ui->api;
+    if (ui->hwid) job->hwid = *ui->hwid;
+    job->hwnd = ui->hwnd;
+    job->license = std::move(lic);
+
+    unsigned tid = 0;
+    ui->job = job;
+    ui->hThread = (HANDLE)_beginthreadex(nullptr, 0, activation_worker, job, 0, &tid);
+    if (!ui->hThread) {
+        ui->job = nullptr;
+        ui_free_job(job);
+        ui_set_status(ui, L"Impossibile avviare l'attivazione. Riprova.", true);
+        return;
+    }
+
+    ui->busy = true;
+    ui_set_status(ui, L"Attivazione in corso...", false);
+    EnableWindow(ui->hEdit, FALSE);
+    EnableWindow(ui->hOk, FALSE);
+    EnableWindow(ui->hCancel, FALSE);
+}
+
+static void ui_cancel(ActivationUi* ui) {
+    if (!ui || ui->busy) return;
+    ui->cancelled = true;
+    if (ui->hwnd) DestroyWindow(ui->hwnd);
+}
+
+static void ui_finish_activation(ActivationUi* ui) {
+    ActivationJob* job = ui_join_job(ui);
+    if (job) {
+        ui->result = std::move(job->result);
+        ui_free_job(job);
+    }
+    ui->busy = false;
+    if (ui->result.ok) {
+        ui->activated = true;
+        if (ui->hEdit) SetWindowTextW(ui->hEdit, L"");
+        DestroyWindow(ui->hwnd);
+        return;
+    }
+    log_line("activation failed: stage=%s status=%d network=%d err=%s", ui->result.stage.c_str(),
+             ui->result.http_status, ui->result.network ? 1 : 0,
+             sanitize_log_text(ui->result.error.c_str()).c_str());
+    ui_set_status(ui, format_activation_error(ui->result), true);
+    EnableWindow(ui->hEdit, TRUE);
+    EnableWindow(ui->hCancel, TRUE);
+    ui_update_ok(ui);
+    SetFocus(ui->hEdit);
+    SendMessageW(ui->hEdit, EM_SETSEL, 0, -1);
+}
+
+static LRESULT CALLBACK act_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    ActivationUi* ui = (ActivationUi*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+
+    switch (msg) {
+    case WM_NCCREATE: {
+        CREATESTRUCTW* cs = (CREATESTRUCTW*)lp;
+        ui = (ActivationUi*)cs->lpCreateParams;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)ui);
+        if (ui) ui->hwnd = hwnd;
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    case WM_CREATE: {
+        if (!ui) return -1;
+        HINSTANCE hi = ((CREATESTRUCTW*)lp)->hInstance;
+        auto mk = [&](DWORD exStyle, const wchar_t* cls, const wchar_t* text, DWORD style,
+                      int x, int y, int w, int h, int id, HFONT font) -> HWND {
+            HWND c = CreateWindowExW(exStyle, cls, text, style, x, y, w, h, hwnd,
+                                     (HMENU)(INT_PTR)id, hi, nullptr);
+            if (c && font) SendMessageW(c, WM_SETFONT, (WPARAM)font, FALSE);
+            return c;
+        };
+        HWND hTitle = mk(0, L"STATIC", L"Attiva Void su questo PC",
+                         WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+                         22, 18, 456, 28, 0, ui->hTitleFont);
+        HWND hBody = mk(0, L"STATIC",
+                        L"Inserisci la tua license key. Verrà salvata su questo PC\ne non ti verrà chiesta di nuovo.",
+                        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+                        22, 52, 456, 46, 0, ui->hFont);
+        HWND hLabel = mk(0, L"STATIC", L"License key",
+                         WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+                         22, 104, 456, 18, 0, ui->hFont);
+        ui->hEdit = mk(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                       22, 123, 456, 26, IDC_ACT_EDIT, ui->hFont);
+        ui->hStatus = mk(0, L"STATIC", L"",
+                         WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+                         22, 156, 456, 46, IDC_ACT_STATUS, ui->hFont);
+        ui->hOk = mk(0, L"BUTTON", L"Attiva",
+                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                     258, 216, 110, 30, IDC_ACT_OK, ui->hFont);
+        ui->hCancel = mk(0, L"BUTTON", L"Annulla",
+                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                         378, 216, 100, 30, IDC_ACT_CANCEL, ui->hFont);
+        if (!hTitle || !hBody || !hLabel || !ui->hEdit || !ui->hStatus || !ui->hOk || !ui->hCancel)
+            return -1;
+        SendMessageW(ui->hEdit, EM_SETLIMITTEXT, 512, 0);
+        ui_update_ok(ui);
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC hdc = (HDC)wp;
+        if (ui) {
+            SetBkMode(hdc, TRANSPARENT);
+            if ((HWND)lp == ui->hStatus)
+                SetTextColor(hdc, ui->status_error ? RGB(185, 28, 28) : RGB(60, 70, 85));
+            else
+                SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
+        }
+        return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+    }
+    case WM_COMMAND: {
+        if (!ui) break;
+        int id = LOWORD(wp);
+        int code = HIWORD(wp);
+        if (id == IDC_ACT_EDIT && code == EN_CHANGE) {
+            ui_update_ok(ui);
+            return 0;
+        }
+        if (id == IDC_ACT_OK || id == IDOK) {
+            ui_start_activation(ui);
+            return 0;
+        }
+        if (id == IDC_ACT_CANCEL || id == IDCANCEL) {
+            ui_cancel(ui);
+            return 0;
+        }
+        break;
+    }
+    case WM_CLOSE:
+        if (!ui || ui->busy) return 0;
+        ui_cancel(ui);
+        return 0;
+    case WM_APP_ACT_DONE:
+        if (ui && !ui->window_destroyed) ui_finish_activation(ui);
+        return 0;
+    case WM_DESTROY:
+        if (ui) {
+            ui->window_destroyed = true;
+            ActivationJob* job = ui_join_job(ui);
+            ui_free_job(job);
+            if (ui->hEdit) SetWindowTextW(ui->hEdit, L"");
+        }
+        PostQuitMessage(0);
+        return 0;
+    case WM_NCDESTROY:
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        break;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static StagePromptResult prompt_license_activation(const ApiUrl& api, const std::string& hwid) {
+    StagePromptResult out;
+    HINSTANCE hi = GetModuleHandleW(nullptr);
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = act_wndproc;
+    wc.hInstance = hi;
+    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.lpszClassName = kActClass;
+    ATOM atom = RegisterClassExW(&wc);
+    if (!atom && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        out.ui_error = true;
+        return out;
+    }
+
+    ActivationUi ui;
+    ui.api = &api;
+    ui.hwid = &hwid;
+    ui.hFont = make_ui_font(1, 1, 0);
+    ui.hTitleFont = make_ui_font(3, 2, FW_SEMIBOLD);
+
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    DWORD exStyle = WS_EX_TOPMOST | WS_EX_APPWINDOW;
+    RECT rc{0, 0, 500, 268};
+    AdjustWindowRectEx(&rc, style, FALSE, exStyle);
+    int ww = rc.right - rc.left, wh = rc.bottom - rc.top;
+    RECT wa{};
+    if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0)) {
+        wa.left = 0;
+        wa.top = 0;
+        wa.right = GetSystemMetrics(SM_CXSCREEN);
+        wa.bottom = GetSystemMetrics(SM_CYSCREEN);
+    }
+    int x = wa.left + ((wa.right - wa.left) - ww) / 2;
+    int y = wa.top + ((wa.bottom - wa.top) - wh) / 2;
+
+    HWND hwnd = CreateWindowExW(exStyle, kActClass, L"Void - Attivazione", style, x, y, ww, wh,
+                                nullptr, nullptr, hi, &ui);
+    if (!hwnd) {
+        out.ui_error = true;
+    } else {
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+        UpdateWindow(hwnd);
+        SetForegroundWindow(hwnd);
+        BringWindowToTop(hwnd);
+        SetFocus(ui.hEdit);
+
+        MSG msg;
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            if (msg.message == WM_KEYDOWN && IsChild(hwnd, msg.hwnd)) {
+                if (msg.wParam == VK_RETURN) {
+                    if (msg.hwnd == ui.hCancel) ui_cancel(&ui);
+                    else ui_start_activation(&ui);
+                    continue;
+                }
+                if (msg.wParam == VK_ESCAPE) {
+                    ui_cancel(&ui);
+                    continue;
+                }
+            }
+            if (!IsDialogMessageW(hwnd, &msg)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        ActivationJob* job = ui_join_job(&ui);
+        ui_free_job(job);
+        if (ui.activated) {
+            out.activated = true;
+            out.dt = std::move(ui.result.dt);
+            out.plan = std::move(ui.result.plan);
+        } else if (!ui.cancelled) {
+            out.cancelled = true;
+        }
+        wipe_string(ui.result.error);
+        wipe_string(ui.result.plan);
+        wipe_string(ui.result.dt.token);
+        wipe_string(ui.result.dt.hwid);
+        wipe_string(ui.result.dt.username);
+        if (IsWindow(hwnd)) DestroyWindow(hwnd);
+    }
+
+    if (ui.hFont) DeleteObject(ui.hFont);
+    if (ui.hTitleFont) DeleteObject(ui.hTitleFont);
+    if (atom) UnregisterClassW(kActClass, hi);
+    return out;
 }
 
 // ── Temp client: write, launch, wait, zero-wipe, delete ─────────────────────
@@ -207,10 +614,26 @@ static int run_stage(int argc, wchar_t** argv) {
     std::string terr;
     if (!load_token(dt, terr)) {
         log_line("token load failed: %s", terr.c_str());
-        if (terr == "missing") {
+        if (!g_no_ui) {
+            log_line("showing activation dialog");
+            StagePromptResult pr = prompt_license_activation(api, hwid);
+            if (pr.activated) {
+                dt = std::move(pr.dt);
+                log_line("activation dialog completed: user=%s plan=%s", dt.username.c_str(),
+                         pr.plan.c_str());
+                wipe_string(pr.plan);
+                wipe_string(pr.dt.token);
+            } else {
+                if (pr.ui_error) {
+                    log_line("activation dialog failed to open");
+                    return stage_fail(2, L"Void non è attivato su questo PC.\n\nEsegui void_activate.exe con la tua license key, poi avvia FiveM.");
+                }
+                log_line("activation cancelled by user");
+                return 2;
+            }
+        } else {
             return stage_fail(2, L"Void non è attivato su questo PC.\n\nEsegui void_activate.exe con la tua license key, poi avvia FiveM.");
         }
-        return stage_fail(2, L"Token di attivazione non valido su questo PC.\n\nEsegui di nuovo void_activate.exe.");
     }
     log_line("token ok: user=%s saved_hwid=%s", dt.username.c_str(), dt.hwid.c_str());
 

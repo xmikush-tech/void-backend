@@ -13,6 +13,157 @@ struct Manifest {
     uint64_t size = 0;
 };
 
+// ── Activation (license key -> HWID-bound device token) ─────────────────────
+
+static std::wstring trim_ws_w(const std::wstring& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == L' ' || s[a] == L'\t' || s[a] == L'\r' || s[a] == L'\n')) a++;
+    while (b > a && (s[b - 1] == L' ' || s[b - 1] == L'\t' || s[b - 1] == L'\r' || s[b - 1] == L'\n')) b--;
+    return s.substr(a, b - a);
+}
+
+static std::string trim_ws_ascii(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) a++;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) b--;
+    return s.substr(a, b - a);
+}
+
+static void wipe_string(std::string& s) {
+    if (!s.empty()) secure_zero(&s[0], s.size());
+    s.clear();
+}
+
+static void wipe_wstring(std::wstring& s) {
+    if (!s.empty()) secure_zero(&s[0], s.size() * sizeof(wchar_t));
+    s.clear();
+}
+
+static void wipe_json_fields(std::vector<JsonField>& fields) {
+    for (auto& f : fields) wipe_string(f.value);
+    fields.clear();
+}
+
+static std::string api_error_field(const HttpResult& r) {
+    std::vector<JsonField> f = json_parse_object(r.body);
+    std::string msg;
+    json_field_string(f, "error", msg);
+    if (msg.empty()) json_field_string(f, "message", msg);
+    if (msg.empty()) msg = r.body.substr(0, 200);
+    return msg;
+}
+
+struct ActivationResult {
+    bool ok = false;
+    bool network = false;
+    int http_status = 0;
+    std::string stage;   // input | login | device | save
+    std::string error;
+    DeviceToken dt;
+    std::string plan;
+};
+
+// POST /api/loader/auth (caller builds the body) -> /api/loader/device-token ->
+// save_token. Sensitive request/response copies are wiped on every path.
+static ActivationResult activate_with_auth_body(const ApiUrl& api, const std::string& hwid,
+                                                std::string auth_body, const char* label) {
+    ActivationResult out;
+    HttpResult r = http_request(api, L"POST", "/api/loader/auth",
+                                "Content-Type: application/json\r\nAccept: application/json\r\n",
+                                auth_body.data(), auth_body.size(), 256 * 1024, 12000);
+    wipe_string(auth_body);
+    if (!r.ok) {
+        out.stage = "login";
+        out.network = true;
+        out.error = r.error;
+        return out;
+    }
+    out.http_status = (int)r.status;
+    if (r.status != 200) {
+        out.stage = "login";
+        out.error = api_error_field(r);
+        wipe_string(r.body);
+        return out;
+    }
+    std::vector<JsonField> f = json_parse_object(r.body);
+    std::string session;
+    if (!json_field_string(f, "session_token", session) || session.empty()) {
+        wipe_json_fields(f);
+        wipe_string(r.body);
+        out.stage = "login";
+        out.error = "Risposta login inattesa dal server.";
+        return out;
+    }
+    wipe_json_fields(f);
+    wipe_string(r.body);
+
+    std::string dev_body = std::string("{\"hwid\":\"") + json_escape(hwid) + "\"}";
+    HttpResult d = http_request(api, L"POST", "/api/loader/device-token",
+                                "Content-Type: application/json\r\nAccept: application/json\r\nAuthorization: Bearer " +
+                                    session + "\r\n",
+                                dev_body.data(), dev_body.size(), 256 * 1024, 12000);
+    wipe_string(session);
+    if (!d.ok) {
+        out.stage = "device";
+        out.network = true;
+        out.http_status = 0;
+        out.error = d.error;
+        return out;
+    }
+    out.http_status = (int)d.status;
+    if (d.status != 200) {
+        out.stage = "device";
+        out.error = api_error_field(d);
+        wipe_string(d.body);
+        return out;
+    }
+    std::vector<JsonField> df = json_parse_object(d.body);
+    DeviceToken dt;
+    if (!json_field_string(df, "device_token", dt.token) || dt.token.empty()) {
+        wipe_json_fields(df);
+        wipe_string(d.body);
+        out.stage = "device";
+        out.error = "Il server non ha restituito il token dispositivo.";
+        return out;
+    }
+    json_field_string(df, "username", dt.username);
+    json_field_string(df, "plan", out.plan);
+    dt.hwid = hwid;
+    wipe_json_fields(df);
+    wipe_string(d.body);
+
+    std::string serr;
+    if (!save_token(dt, serr)) {
+        wipe_string(dt.token);
+        out.stage = "save";
+        out.http_status = 0;
+        out.error = serr;
+        return out;
+    }
+    log_line("activate ok: user=%s hwid=%s plan=%s via=%s", dt.username.c_str(), hwid.c_str(),
+             out.plan.c_str(), label ? label : "?");
+    out.dt = dt;
+    out.ok = true;
+    return out;
+}
+
+static ActivationResult activate_with_license(const ApiUrl& api, const std::string& hwid,
+                                              const std::string& license_in) {
+    std::string lic = trim_ws_ascii(license_in);
+    if (lic.empty()) {
+        ActivationResult out;
+        out.stage = "input";
+        out.error = "License key vuota.";
+        return out;
+    }
+    std::string body = std::string("{\"license_key\":\"") + json_escape(lic) +
+                       "\",\"hwid\":\"" + json_escape(hwid) + "\"}";
+    wipe_string(lic);
+    ActivationResult out = activate_with_auth_body(api, hwid, body, "license");
+    wipe_string(body);
+    return out;
+}
+
 static bool valid_version_str(const std::string& v) {
     if (v.empty() || v.size() > 40) return false;
     unsigned char c0 = (unsigned char)v[0];

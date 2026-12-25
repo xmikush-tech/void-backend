@@ -17,13 +17,6 @@
 
 #pragma comment(linker, "/SUBSYSTEM:CONSOLE")
 
-static std::wstring trim_ws(const std::wstring& s) {
-    size_t a = 0, b = s.size();
-    while (a < b && (s[a] == L' ' || s[a] == L'\t' || s[a] == L'\r' || s[a] == L'\n')) a++;
-    while (b > a && (s[b - 1] == L' ' || s[b - 1] == L'\t' || s[b - 1] == L'\r' || s[b - 1] == L'\n')) b--;
-    return s.substr(a, b - a);
-}
-
 static bool read_console_line(const std::wstring& prompt, std::wstring& out, bool hidden) {
     HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
     HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -50,7 +43,7 @@ static bool read_console_line(const std::wstring& prompt, std::wstring& out, boo
     if (!ok) {
         std::string line;
         if (!std::getline(std::cin, line)) return false;
-        out = trim_ws(to_wide(line));
+        out = trim_ws_w(to_wide(line));
         return true;
     }
     while (rd > 0 && (buf[rd - 1] == L'\r' || buf[rd - 1] == L'\n')) rd--;
@@ -58,23 +51,13 @@ static bool read_console_line(const std::wstring& prompt, std::wstring& out, boo
     return true;
 }
 
-static std::string api_error_field(const HttpResult& r) {
-    std::vector<JsonField> f = json_parse_object(r.body);
-    std::string msg;
-    json_field_string(f, "error", msg);
-    if (msg.empty()) json_field_string(f, "message", msg);
-    if (msg.empty()) msg = r.body.substr(0, 200);
-    return msg;
-}
-
-static void print_api_error(const char* what, const HttpResult& r) {
-    if (!r.ok) {
-        con_err("[!] %s: errore di rete (%s)\n", what, r.error.c_str());
+static void print_activation_error(const char* what, const ActivationResult& ar) {
+    if (ar.network) {
+        con_err("[!] %s: errore di rete (%s)\n", what, ar.error.c_str());
         return;
     }
-    std::string msg = api_error_field(r);
-    con_err("[!] %s: HTTP %lu - %s\n", what, (unsigned long)r.status, msg.c_str());
-    if (r.status == 403) {
+    con_err("[!] %s: HTTP %d - %s\n", what, ar.http_status, ar.error.c_str());
+    if (ar.http_status == 403) {
         con_err("    Se hai cambiato PC o scheda di rete, chiedi il reset HWID al supporto.\n");
     }
 }
@@ -108,53 +91,26 @@ static void print_latest_release(const ApiUrl& api, const DeviceToken& dt, const
 
 static int activate_flow(const ApiUrl& api, const std::string& hwid, const std::string& auth_body, const std::string& label) {
     con_out("[*] Accesso come %s...\n", label.c_str());
-    HttpResult r = http_request(api, L"POST", "/api/loader/auth",
-                                "Content-Type: application/json\r\nAccept: application/json\r\n",
-                                auth_body.data(), auth_body.size(), 256 * 1024, 12000);
-    if (!r.ok || r.status != 200) {
-        print_api_error("login", r);
+    ActivationResult ar = activate_with_auth_body(api, hwid, auth_body, label.c_str());
+    if (!ar.ok) {
+        if (ar.stage == "login") print_activation_error("login", ar);
+        else if (ar.stage == "device") print_activation_error("device-token", ar);
+        else if (ar.stage == "save") {
+            con_err("[!] Impossibile salvare il token in C:\\ProgramData\\Void (%s).\n", ar.error.c_str());
+            con_err("    Esegui void_activate.exe come amministratore e riprova.\n");
+        } else {
+            con_err("[!] %s\n", ar.error.c_str());
+        }
         return 1;
     }
-    std::vector<JsonField> f = json_parse_object(r.body);
-    std::string session;
-    if (!json_field_string(f, "session_token", session) || session.empty()) {
-        con_err("[!] Risposta login inattesa dal server.\n");
-        return 1;
-    }
-
-    std::string dev_body = std::string("{\"hwid\":\"") + json_escape(hwid) + "\"}";
-    HttpResult d = http_request(api, L"POST", "/api/loader/device-token",
-                                "Content-Type: application/json\r\nAccept: application/json\r\nAuthorization: Bearer " + session + "\r\n",
-                                dev_body.data(), dev_body.size(), 256 * 1024, 12000);
-    if (!d.ok || d.status != 200) {
-        print_api_error("device-token", d);
-        return 1;
-    }
-    std::vector<JsonField> df = json_parse_object(d.body);
-    DeviceToken dt;
-    std::string plan;
-    if (!json_field_string(df, "device_token", dt.token) || dt.token.empty()) {
-        con_err("[!] Il server non ha restituito il token dispositivo.\n");
-        return 1;
-    }
-    json_field_string(df, "username", dt.username);
-    json_field_string(df, "plan", plan);
-    dt.hwid = hwid;
-
-    std::string serr;
-    if (!save_token(dt, serr)) {
-        con_err("[!] Impossibile salvare il token in C:\\ProgramData\\Void (%s).\n", serr.c_str());
-        con_err("    Esegui void_activate.exe come amministratore e riprova.\n");
-        return 1;
-    }
-    log_line("activate ok: user=%s hwid=%s plan=%s", dt.username.c_str(), hwid.c_str(), plan.c_str());
 
     con_out("[OK] Attivazione completata.\n");
-    con_out("     Utente: %s%s%s\n", dt.username.c_str(), plan.empty() ? "" : "  |  Piano: ", plan.c_str());
+    con_out("     Utente: %s%s%s\n", ar.dt.username.c_str(), ar.plan.empty() ? "" : "  |  Piano: ", ar.plan.c_str());
     con_out("     HWID:   %s\n", hwid.c_str());
     con_out("     Token salvato in C:\\ProgramData\\Void\\device.dat\n");
-    print_latest_release(api, dt, hwid);
+    print_latest_release(api, ar.dt, hwid);
     con_out("\nOra avvia FiveM: il client Void si avvia e si aggiorna da solo.\n");
+    wipe_string(ar.dt.token);
     return 0;
 }
 
@@ -235,7 +191,7 @@ static int run_activate(int argc, wchar_t** argv) {
             con_err("[!] Input non disponibile.\n");
             return 2;
         }
-        line = trim_ws(line);
+        line = trim_ws_w(line);
         if (!line.empty()) {
             w_license = line;
             has_license = true;
@@ -250,14 +206,17 @@ static int run_activate(int argc, wchar_t** argv) {
     rotate_log_if_needed();
 
     if (has_license) {
-        std::string lic = to_utf8(trim_ws(w_license));
+        std::string lic = to_utf8(trim_ws_w(w_license));
         if (lic.empty()) { con_err("[!] License key vuota.\n"); return 2; }
         std::string body = std::string("{\"license_key\":\"") + json_escape(lic) +
                            "\",\"hwid\":\"" + json_escape(hwid) + "\"}";
-        return activate_flow(api, hwid, body, "license key");
+        wipe_string(lic);
+        int rc = activate_flow(api, hwid, body, "license key");
+        wipe_string(body);
+        return rc;
     }
 
-    std::wstring user = trim_ws(w_user);
+    std::wstring user = trim_ws_w(w_user);
     if (user.empty()) { con_err("[!] Username mancante.\n"); return 2; }
     if (!has_pass) {
         if (!read_console_line(L"Password: ", w_pass, true)) {
@@ -271,7 +230,11 @@ static int run_activate(int argc, wchar_t** argv) {
     std::string body = std::string("{\"username\":\"") + json_escape(u) +
                        "\",\"password\":\"" + json_escape(p) +
                        "\",\"hwid\":\"" + json_escape(hwid) + "\"}";
-    return activate_flow(api, hwid, body, u);
+    wipe_string(p);
+    wipe_wstring(w_pass);
+    int rc = activate_flow(api, hwid, body, u);
+    wipe_string(body);
+    return rc;
 }
 
 int main() {
