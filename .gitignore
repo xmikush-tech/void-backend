@@ -1,0 +1,9 @@
+node_modules/
+.env
+void.db
+void.db-*
+releases/
+build/
+dist/
+*.obj
+*.pdb

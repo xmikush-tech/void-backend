@@ -12,7 +12,7 @@ const path = require('path');
 const https = require('https');
 const querystring = require('querystring');
 const {
-  db, createUser, authenticate, setPassword, bindHwid, resetHwid,
+  DB_DIR, db, createUser, authenticate, setPassword, bindHwid, resetHwid,
   renewSubscription, checkExpired, logAuth,
   stmts, daysLeft, generateKey, calcExpiry
 } = require('./db');
@@ -28,6 +28,17 @@ const ADMIN_DISCORD_IDS = (process.env.ADMIN_DISCORD_IDS || '')
   .split(',').map(s => s.trim()).filter(Boolean);
 function isAdminDiscordId(discordId) {
   return !!discordId && ADMIN_DISCORD_IDS.includes(String(discordId));
+}
+
+// Auto-update: encrypted client releases + Discord changelog announcements
+const RELEASES_DIR = process.env.RELEASES_DIR || path.join(DB_DIR, 'releases');
+const DISCORD_ANNOUNCE_WEBHOOK = process.env.DISCORD_ANNOUNCE_WEBHOOK || process.env.DISCORD_WEBHOOK_URL || '';
+const DISCORD_ANNOUNCE_ROLE_ID = (process.env.DISCORD_ANNOUNCE_ROLE_ID || '').trim();
+const DEVICE_TOKEN_TTL = process.env.DEVICE_TOKEN_TTL || '365d';
+try {
+  fs.mkdirSync(RELEASES_DIR, { recursive: true });
+} catch (e) {
+  console.error('[RELEASES] Cannot create releases dir:', e.message);
 }
 
 app.use(cors());
@@ -320,8 +331,8 @@ app.post('/api/hwid/reset', authMiddleware, (req, res) => {
 // ─── LOADER AUTH ── called by the desktop loader (username + password) and
 // legacy PowerShell launchers (license_key) ───
 
-function signLoaderToken(user, hwid, ttl) {
-  const payload = { id: user.id, type: 'loader' };
+function signLoaderToken(user, hwid, ttl, extra) {
+  const payload = { ...(extra || {}), id: user.id, type: 'loader' };
   if (hwid) payload.hwid = hwid;
   return jwt.sign(payload, JWT_SECRET, { expiresIn: ttl });
 }
@@ -411,6 +422,50 @@ app.post('/api/loader/auth', (req, res) => {
     expires_at: user.expires_at,
     // The legacy loader uses this token to download the payload
     session_token: signLoaderToken(user, null, '5m'),
+  });
+});
+
+// ─── LOADER DEVICE TOKEN ── long-lived, HWID-bound token for the VoidEFI stage ───
+// The activation tool logs in with license_key or username+password, then trades
+// the short loader session token for this device token (stored DPAPI-protected).
+
+app.post('/api/loader/device-token', (req, res) => {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) return res.status(401).json({ error: 'No token' });
+
+  let payload;
+  try { payload = jwt.verify(header.slice(7), JWT_SECRET); }
+  catch { return res.status(401).json({ error: 'Invalid or expired token' }); }
+  if (payload.type !== 'loader') return res.status(401).json({ error: 'Invalid token type' });
+
+  const user = stmts.findById.get(payload.id);
+  if (!user) return res.status(401).json({ error: 'User not found' });
+  if (user.status !== 'active') return res.status(403).json({ error: `Account ${user.status}` });
+  if (user.expires_at && new Date(user.expires_at) < new Date()) {
+    return res.status(403).json({ error: 'Subscription expired' });
+  }
+  if (!user.plan || user.plan === 'none') {
+    return res.status(403).json({ error: 'No active license on this account' });
+  }
+
+  const hwid = typeof (req.body || {}).hwid === 'string' ? req.body.hwid.trim() : '';
+  if (!hwid) return res.status(400).json({ error: 'Missing hwid' });
+  if (payload.hwid && payload.hwid !== hwid) {
+    return res.status(403).json({ error: 'HWID mismatch. Contact support for reset.' });
+  }
+  if (user.hwid && user.hwid !== hwid) {
+    return res.status(403).json({ error: 'HWID mismatch. Contact support for reset.' });
+  }
+  if (!user.hwid) bindHwid(user.id, hwid);
+
+  const device_token = signLoaderToken(user, hwid, DEVICE_TOKEN_TTL, { device: true });
+  logAuth(user.id, req.ip, hwid, 'device_token');
+  res.json({
+    ok: true,
+    device_token,
+    username: user.username,
+    plan: user.plan,
+    expires_at: user.expires_at,
   });
 });
 
@@ -1006,6 +1061,280 @@ app.post('/api/internal/sync-redeem', (req, res) => {
 
   console.log(`[SYNC] Redeemed ${license_key} → discord:${discord_id} plan:${plan}`);
   res.json({ ok: true });
+});
+
+// ─── CLIENT RELEASES / AUTO-UPDATE ──────────────────────────────────────────
+// Flow: create draft (POST metadata) -> upload vcrypt blob -> publish (sets
+// current + posts Discord changelog). The VoidEFI stage fetches /api/loader/manifest
+// with its device token and downloads the encrypted blob from /api/loader/client/:version.
+//
+// The blob is a regular VoidEFI client.bin (vcrypt: 24-byte header + XOR stream),
+// so the stage decrypts it in memory with the same key as the USB payload format.
+
+const RELEASE_VERSION_RE = /^[0-9A-Za-z][0-9A-Za-z._-]{0,39}$/;
+
+function isValidVersion(v) {
+  return typeof v === 'string' && RELEASE_VERSION_RE.test(v) && !v.includes('..');
+}
+
+function publicReleaseInfo(rel) {
+  return {
+    version: rel.version,
+    changelog: rel.changelog || '',
+    min_stage: rel.min_stage || '1.0.0',
+    published_at: rel.published_at ? String(rel.published_at).replace(' ', 'T') + 'Z' : null,
+  };
+}
+
+function adminReleaseInfo(rel) {
+  return {
+    ...publicReleaseInfo(rel),
+    sha256: rel.sha256,
+    size: rel.size,
+    ready: !!rel.ready,
+    is_current: !!rel.is_current,
+    filename: rel.filename,
+    created_at: rel.created_at,
+  };
+}
+
+// Validates a Bearer loader/device token (+ optional X-Void-Hwid) for the stage.
+function verifyLoaderAccess(req) {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) return { status: 401, error: 'No token' };
+
+  let payload;
+  try { payload = jwt.verify(header.slice(7), JWT_SECRET); }
+  catch { return { status: 401, error: 'Invalid or expired token' }; }
+  if (payload.type !== 'loader') return { status: 401, error: 'Invalid token type' };
+
+  const user = stmts.findById.get(payload.id);
+  if (!user) return { status: 401, error: 'User not found' };
+  if (user.status !== 'active') return { status: 403, error: `Account ${user.status}` };
+  if (user.expires_at && new Date(user.expires_at) < new Date()) {
+    return { status: 403, error: 'Subscription expired' };
+  }
+  if (!user.plan || user.plan === 'none') {
+    return { status: 403, error: 'No active license on this account' };
+  }
+
+  const hwid = String(req.headers['x-void-hwid'] || req.query.hwid || '').trim();
+  if (payload.device) {
+    // Long-lived device tokens are strictly tied to the bound HWID.
+    if (!payload.hwid) return { status: 403, error: 'Invalid device token' };
+    if (hwid && hwid !== payload.hwid) return { status: 403, error: 'HWID mismatch' };
+    if (!user.hwid || user.hwid !== payload.hwid) {
+      return { status: 403, error: 'HWID mismatch. Contact support for reset.' };
+    }
+  } else {
+    if (payload.hwid && hwid && payload.hwid !== hwid) return { status: 403, error: 'HWID mismatch' };
+    if (user.hwid && hwid && user.hwid !== hwid) return { status: 403, error: 'HWID mismatch' };
+  }
+  return { ok: true, payload, user };
+}
+
+async function announceRelease(rel) {
+  if (!DISCORD_ANNOUNCE_WEBHOOK) return { announced: false, reason: 'webhook not configured' };
+
+  const mention = DISCORD_ANNOUNCE_ROLE_ID ? `<@&${DISCORD_ANNOUNCE_ROLE_ID}>` : '';
+  const changelog = String(rel.changelog || '').trim() || 'Nuovo aggiornamento disponibile.';
+  const body = {
+    username: 'Void',
+    allowed_mentions: DISCORD_ANNOUNCE_ROLE_ID
+      ? { parse: [], roles: [String(DISCORD_ANNOUNCE_ROLE_ID)] }
+      : { parse: [] },
+    embeds: [{
+      title: `Void Client v${rel.version}`,
+      description: changelog.slice(0, 4000),
+      color: 0x0f0f12,
+      footer: { text: 'No update required — just reinject' },
+      timestamp: new Date().toISOString(),
+    }],
+  };
+  if (mention) body.content = mention;
+
+  try {
+    const r = await fetch(DISCORD_ANNOUNCE_WEBHOOK, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!r.ok) {
+      const txt = await r.text().catch(() => '');
+      console.error(`[DISCORD] announce failed HTTP ${r.status}: ${txt.slice(0, 200)}`);
+      return { announced: false, reason: `Discord HTTP ${r.status}` };
+    }
+    return { announced: true };
+  } catch (err) {
+    console.error('[DISCORD] announce error:', err.message);
+    return { announced: false, reason: err.message };
+  }
+}
+
+// Public manifest (dashboard / website): version + changelog only
+app.get('/api/manifest', (req, res) => {
+  const rel = stmts.currentRelease.get();
+  if (!rel) return res.status(404).json({ error: 'No release published' });
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ ok: true, ...publicReleaseInfo(rel) });
+});
+
+// Authenticated manifest for the VoidEFI stage
+app.get('/api/loader/manifest', (req, res) => {
+  const access = verifyLoaderAccess(req);
+  if (!access.ok) return res.status(access.status).json({ error: access.error });
+
+  const rel = stmts.currentRelease.get();
+  if (!rel) return res.status(404).json({ error: 'No release published' });
+
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    ok: true,
+    version: rel.version,
+    changelog: rel.changelog || '',
+    client_sha256: rel.sha256,
+    client_size: rel.size,
+    min_stage: rel.min_stage || '1.0.0',
+    download_url: `/api/loader/client/${encodeURIComponent(rel.version)}`,
+    published_at: rel.published_at ? String(rel.published_at).replace(' ', 'T') + 'Z' : null,
+  });
+});
+
+// Token-protected encrypted client download
+app.get('/api/loader/client/:version', (req, res) => {
+  const access = verifyLoaderAccess(req);
+  if (!access.ok) return res.status(access.status).json({ error: access.error });
+
+  const rel = stmts.findRelease.get(req.params.version);
+  if (!rel || !rel.ready || !rel.filename) {
+    return res.status(404).json({ error: 'Release not found' });
+  }
+  const blobPath = path.join(RELEASES_DIR, path.basename(rel.filename));
+  if (!fs.existsSync(blobPath)) {
+    return res.status(404).json({ error: 'Release blob missing — republish it' });
+  }
+  res.setHeader('Content-Type', 'application/octet-stream');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-SHA256', rel.sha256 || '');
+  res.download(blobPath, `client_${rel.version}.bin`);
+});
+
+// ── Admin release management ──
+
+app.get('/api/admin/releases', adminMiddleware, (req, res) => {
+  res.json({ releases: stmts.listReleases.all().map(adminReleaseInfo) });
+});
+
+// Step 1: create draft release metadata
+app.post('/api/admin/releases', adminMiddleware, (req, res) => {
+  const body = req.body || {};
+  const version = String(body.version || '').trim();
+  const changelog = typeof body.changelog === 'string' ? body.changelog : '';
+  const min_stage = String(body.min_stage || '1.0.0').trim() || '1.0.0';
+
+  if (!isValidVersion(version)) return res.status(400).json({ error: 'Invalid version (use e.g. 1.2.0)' });
+  if (!isValidVersion(min_stage)) return res.status(400).json({ error: 'Invalid min_stage version' });
+  if (stmts.findRelease.get(version)) {
+    return res.status(409).json({ error: 'Release version already exists — PATCH it or use a new version' });
+  }
+  stmts.createRelease.run(version, changelog, min_stage);
+  const rel = stmts.findRelease.get(version);
+  res.json({
+    ok: true,
+    release: adminReleaseInfo(rel),
+    upload_url: `/api/admin/releases/${encodeURIComponent(version)}/blob`,
+  });
+});
+
+// Update changelog / min_stage (draft or published)
+app.patch('/api/admin/releases/:version', adminMiddleware, (req, res) => {
+  const rel = stmts.findRelease.get(req.params.version);
+  if (!rel) return res.status(404).json({ error: 'Release not found' });
+  const body = req.body || {};
+  const changelog = typeof body.changelog === 'string' ? body.changelog : rel.changelog;
+  const min_stage = body.min_stage !== undefined ? String(body.min_stage).trim() : rel.min_stage;
+  if (!isValidVersion(min_stage)) return res.status(400).json({ error: 'Invalid min_stage version' });
+  stmts.updateReleaseMeta.run(changelog, min_stage, req.params.version);
+  res.json({ ok: true, release: adminReleaseInfo(stmts.findRelease.get(req.params.version)) });
+});
+
+// Step 2: upload encrypted client blob (VoidEFI vcrypt format: 24-byte header + ciphertext)
+app.put('/api/admin/releases/:version/blob', adminMiddleware, express.raw({ type: '*/*', limit: '64mb' }), (req, res) => {
+  const rel = stmts.findRelease.get(req.params.version);
+  if (!rel) return res.status(404).json({ error: 'Release not found — create it first' });
+  if (rel.is_current) {
+    return res.status(409).json({ error: 'Release is already published — create a new version to change the client' });
+  }
+  const blob = req.body;
+  if (!Buffer.isBuffer(blob) || blob.length < 32) {
+    return res.status(400).json({ error: 'Empty or invalid blob' });
+  }
+  // Sanity-check the vcrypt header so nobody uploads a raw .exe by mistake.
+  const magic = blob.readUInt32LE(0);
+  const origSize = blob.readUInt32LE(4);
+  if (magic !== 0x56584350) {
+    return res.status(400).json({ error: 'Blob is not a VoidEFI vcrypt payload (magic mismatch)' });
+  }
+  if (24 + origSize !== blob.length) {
+    return res.status(400).json({ error: 'Blob size does not match vcrypt header' });
+  }
+
+  const filename = `${rel.version}.bin`;
+  const dest = path.join(RELEASES_DIR, filename);
+  const tmp = dest + '.uploading';
+  fs.writeFileSync(tmp, blob);
+  fs.renameSync(tmp, dest);
+
+  const sha256 = crypto.createHash('sha256').update(blob).digest('hex');
+  stmts.updateReleaseBlob.run(filename, sha256, blob.length, rel.version);
+  console.log(`[RELEASES] Uploaded ${rel.version} (${blob.length} bytes, sha256 ${sha256})`);
+  res.json({ ok: true, release: adminReleaseInfo(stmts.findRelease.get(rel.version)) });
+});
+
+// Step 3: publish (set current + Discord changelog announcement)
+app.post('/api/admin/releases/:version/publish', adminMiddleware, async (req, res) => {
+  const rel = stmts.findRelease.get(req.params.version);
+  if (!rel) return res.status(404).json({ error: 'Release not found' });
+  if (!rel.ready || !rel.filename) return res.status(400).json({ error: 'Upload the blob before publishing' });
+  if (!fs.existsSync(path.join(RELEASES_DIR, path.basename(rel.filename)))) {
+    return res.status(400).json({ error: 'Blob file missing on server' });
+  }
+  const publishTx = db.transaction(() => {
+    stmts.unpublishAllReleases.run();
+    stmts.publishRelease.run(rel.version);
+  });
+  publishTx();
+
+  const updated = stmts.findRelease.get(rel.version);
+  let announced = false, announceError;
+  if ((req.body || {}).announce !== false) {
+    const result = await announceRelease(updated);
+    announced = result.announced;
+    announceError = result.reason;
+  }
+  console.log(`[RELEASES] Published ${rel.version}${announced ? ' (announced)' : ''}`);
+  res.json({ ok: true, release: adminReleaseInfo(updated), announced, announce_error: announceError });
+});
+
+// Re-send Discord announcement for a release
+app.post('/api/admin/releases/:version/announce', adminMiddleware, async (req, res) => {
+  const rel = stmts.findRelease.get(req.params.version);
+  if (!rel || !rel.ready) return res.status(404).json({ error: 'Release not found' });
+  const result = await announceRelease(rel);
+  res.json({ ok: result.announced, announced: result.announced, announce_error: result.reason });
+});
+
+// Delete a draft / old release (never the current one)
+app.delete('/api/admin/releases/:version', adminMiddleware, (req, res) => {
+  const rel = stmts.findRelease.get(req.params.version);
+  if (!rel) return res.status(404).json({ error: 'Release not found' });
+  if (rel.is_current) return res.status(409).json({ error: 'Cannot delete the current release' });
+  if (rel.filename) {
+    try { fs.unlinkSync(path.join(RELEASES_DIR, path.basename(rel.filename))); } catch {}
+  }
+  stmts.deleteRelease.run(rel.version);
+  res.json({ ok: true, deleted: rel.version });
 });
 
 // ─── HEALTH & EXPIRY CRON ───

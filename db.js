@@ -62,6 +62,20 @@ db.exec(`
     expires_at    TEXT    DEFAULT NULL,
     created_at    TEXT    DEFAULT (datetime('now'))
   );
+
+  CREATE TABLE IF NOT EXISTS releases (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    version       TEXT    UNIQUE NOT NULL,
+    changelog     TEXT    DEFAULT '',
+    min_stage     TEXT    DEFAULT '1.0.0',
+    filename      TEXT    DEFAULT NULL,
+    sha256        TEXT    DEFAULT NULL,
+    size          INTEGER DEFAULT 0,
+    ready         INTEGER DEFAULT 0,
+    is_current    INTEGER DEFAULT 0,
+    created_at    TEXT    DEFAULT (datetime('now')),
+    published_at  TEXT    DEFAULT NULL
+  );
 `);
 
 // ─── PREPARED STATEMENTS ───
@@ -154,6 +168,23 @@ const stmts = {
   expiredUsers: db.prepare(`
     SELECT * FROM users WHERE expires_at IS NOT NULL AND expires_at < datetime('now') AND status = 'active'
   `),
+
+  // ── client releases (auto-update) ──
+  createRelease: db.prepare(`
+    INSERT INTO releases (version, changelog, min_stage) VALUES (?, ?, ?)
+  `),
+  findRelease: db.prepare(`SELECT * FROM releases WHERE version = ?`),
+  listReleases: db.prepare(`SELECT * FROM releases ORDER BY id DESC`),
+  currentRelease: db.prepare(`SELECT * FROM releases WHERE is_current = 1 AND ready = 1 ORDER BY id DESC LIMIT 1`),
+  updateReleaseMeta: db.prepare(`UPDATE releases SET changelog = ?, min_stage = ? WHERE version = ?`),
+  updateReleaseBlob: db.prepare(`
+    UPDATE releases SET filename = ?, sha256 = ?, size = ?, ready = 1 WHERE version = ?
+  `),
+  unpublishAllReleases: db.prepare(`UPDATE releases SET is_current = 0 WHERE is_current = 1`),
+  publishRelease: db.prepare(`
+    UPDATE releases SET is_current = 1, published_at = datetime('now') WHERE version = ?
+  `),
+  deleteRelease: db.prepare(`DELETE FROM releases WHERE version = ?`),
 };
 
 // ─── HELPERS ───
@@ -251,7 +282,7 @@ function logAuth(userId, ip, hwid, action, success = true) {
 }
 
 module.exports = {
-  db, stmts, generateKey, calcExpiry, daysLeft, hashPassword,
+  DB_DIR, db, stmts, generateKey, calcExpiry, daysLeft, hashPassword,
   createUser, authenticate, setPassword, bindHwid, resetHwid,
   renewSubscription, checkExpired, logAuth
 };
