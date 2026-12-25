@@ -38,11 +38,13 @@ static int stage_fail(int code, const std::wstring& body) {
 }
 
 // ── First-run activation dialog (license key -> device.dat) ─────────────────
-//  Borderless dark dialog, painted with GDI and the embedded Void brand mark.
+//  Borderless glossy-black dialog, painted per pixel (anti-aliased shapes and
+//  soft specular reflections) with the embedded Void mark.
 
 static const wchar_t* const kActClass = L"VoidStageActivation";
 static const wchar_t* const kBtnClass = L"VoidStageButton";
 static const UINT WM_APP_ACT_DONE = WM_APP + 101;
+static const wchar_t* const kDiscordUrl = L"https://discord.gg/5AYV9Pvxjc";
 
 enum {
     IDC_ACT_EDIT = 2001,
@@ -51,27 +53,34 @@ enum {
 };
 
 enum { BTN_KIND_PRIMARY = 1, BTN_KIND_SECONDARY = 2 };
+enum { HIT_NONE = 0, HIT_CLOSE, HIT_STATUS_LINK };
 
 // Logical layout (96-dpi units, scaled at runtime).
-static const int kActW = 520;
-static const int kActH = 456;
+static const int kActW = 800;
+static const int kActH = 480;
+static const int kActMargin = 44;
 static const int kBtnPad = 6; // transparent focus-ring margin around the visual button
+static const int kBtnY = 404;
+static const int kBtnH = 36;
+static const int kBtnOkW = 116;
+static const int kBtnCancelW = 88;
+static const int kBtnGap = 12;
+static const int kFieldY = 226;
+static const int kFieldW = 400;
+static const int kFieldH = 40;
+static const int kStatusY = 278;
 
-static const COLORREF kBgTop       = RGB(15, 15, 19);
-static const COLORREF kBgBottom    = RGB(7, 7, 10);
-static const COLORREF kBorderCol   = RGB(38, 38, 47);
-static const COLORREF kTextCol     = RGB(244, 244, 247);
-static const COLORREF kTextDim     = RGB(156, 156, 168);
-static const COLORREF kTextFaint   = RGB(88, 88, 100);
-static const COLORREF kTextLabel   = RGB(140, 140, 152);
-static const COLORREF kFieldBg     = RGB(18, 18, 23);
-static const COLORREF kFieldLine   = RGB(46, 46, 56);
-static const COLORREF kFieldFocus  = RGB(236, 236, 243);
-static const COLORREF kErrCol      = RGB(255, 116, 116);
-static const COLORREF kErrDot      = RGB(229, 72, 77);
-static const COLORREF kFocusRing   = RGB(236, 236, 243);
-static const COLORREF kTextTag     = RGB(126, 126, 140);
-static const COLORREF kPlaceholder = RGB(82, 82, 98);
+static const COLORREF kTextCol      = RGB(244, 244, 248);
+static const COLORREF kTextDim      = RGB(158, 158, 172);
+static const COLORREF kTextLabel    = RGB(128, 128, 144);
+static const COLORREF kFieldBg      = RGB(11, 11, 14);
+static const COLORREF kFieldText    = RGB(238, 238, 244);
+static const COLORREF kFieldLineTop = RGB(60, 60, 72);
+static const COLORREF kFieldLineBot = RGB(34, 34, 42);
+static const COLORREF kFieldFocus   = RGB(232, 232, 240);
+static const COLORREF kErrCol       = RGB(255, 98, 104);
+static const COLORREF kLinkCol      = RGB(196, 196, 210);
+static const COLORREF kPlaceholder  = RGB(74, 74, 88);
 
 struct ActivationJob {
     ApiUrl api;
@@ -90,38 +99,44 @@ struct BtnData {
     bool focused = false;
 };
 
+struct ActivationStatus {
+    std::wstring title;
+    std::wstring detail;
+    bool error = false;
+    bool link = false;
+};
+
 struct ActivationUi {
     HWND hwnd = nullptr;
     HWND hEdit = nullptr;
     HWND hOk = nullptr;
     HWND hCancel = nullptr;
     int dpi = 96;
-    HFONT hHeading = nullptr;
-    HFONT hBody = nullptr;
     HFONT hLabel = nullptr;
     HFONT hEditFont = nullptr;
-    HFONT hWord = nullptr;
-    HFONT hTag = nullptr;
     HFONT hBtn = nullptr;
-    HFONT hFooter = nullptr;
     HFONT hStatus = nullptr;
-    HFONT hBang = nullptr;
+    HFONT hStatusText = nullptr;
     HBRUSH hFieldBrush = nullptr;
     HICON hIconBig = nullptr;
     HICON hIconSmall = nullptr;
     WNDPROC edit_orig = nullptr;
     const ApiUrl* api = nullptr;
     const std::string* hwid = nullptr;
-    std::wstring status_text;
+    std::wstring status_title;
+    std::wstring status_detail;
     RECT close_rc{};
+    RECT status_link_rc{};
+    int field_x = 0, field_y = 0, field_w = 0, field_h = 0;
+    int hover_hit = HIT_NONE;
+    int pressed_hit = HIT_NONE;
     bool busy = false;
     bool activated = false;
     bool cancelled = false;
     bool status_error = false;
+    bool status_link = false;
     bool window_destroyed = false;
     bool edit_focused = false;
-    bool close_hover = false;
-    bool close_pressed = false;
     HANDLE hThread = nullptr;
     ActivationJob* job = nullptr;
     ActivationResult result;
@@ -135,32 +150,66 @@ struct StagePromptResult {
     std::string plan;
 };
 
-static std::wstring format_activation_error(const ActivationResult& ar) {
-    if (ar.stage == "input") return L"Inserisci la tua license key.";
+static ActivationStatus format_activation_error(const ActivationResult& ar) {
+    ActivationStatus st;
+    st.error = true;
+    if (ar.stage == "input") {
+        st.title = L"License key required";
+        st.detail = L"Enter your key to continue.";
+        return st;
+    }
     if (ar.stage == "save") {
-        if (ar.error == "usb") return L"Chiavetta USB Void non trovata.\nInseriscila e riprova.";
-        return L"Impossibile salvare l'attivazione sulla chiavetta USB.\nControlla che non sia bloccata in scrittura e riprova.";
+        if (ar.error == "usb") {
+            st.title = L"USB not found";
+            st.detail = L"Reconnect the Void USB and try again.";
+        } else {
+            st.title = L"Couldn't save activation";
+            st.detail = L"Check that the Void USB is writable and try again.";
+        }
+        return st;
     }
-    if (ar.network) return L"Impossibile contattare il server Void.\nControlla la connessione e riprova.";
+    if (ar.network) {
+        st.title = L"Connection error";
+        st.detail = L"Check your connection and try again.";
+        return st;
+    }
     std::string e = to_lower_ascii(ar.error);
-    if (e.find("invalid license") != std::string::npos)
-        return L"License key non valida.\nControlla di averla inserita correttamente.";
-    if (e.find("hwid mismatch") != std::string::npos)
-        return L"Questa license key è già attivata su un altro PC.\nContatta il supporto per il reset HWID.";
-    if (e.find("expired") != std::string::npos)
-        return L"La licenza è scaduta.\nRinnova per continuare a usare Void.";
-    if (e.find("no active license") != std::string::npos)
-        return L"Nessuna licenza attiva su questo account.";
-    if (e.find("account") != std::string::npos)
-        return L"Account non attivo o sospeso.\nContatta il supporto.";
-    wchar_t buf[160];
-    if (ar.http_status > 0) {
-        swprintf(buf, 160, L"Attivazione non riuscita (HTTP %d).\nRiprova tra qualche minuto o contatta il supporto.",
-                 ar.http_status);
-    } else {
-        swprintf(buf, 160, L"Attivazione non riuscita.\nRiprova tra qualche minuto o contatta il supporto.");
+    if (e.find("invalid license") != std::string::npos ||
+        e.find("license key") != std::string::npos ||
+        e.find("license_key") != std::string::npos) {
+        st.title = L"Wrong key";
+        st.detail = L"Contact on Discord";
+        st.link = true;
+        return st;
     }
-    return buf;
+    if (e.find("hwid mismatch") != std::string::npos) {
+        st.title = L"Key already in use";
+        st.detail = L"Contact on Discord";
+        st.link = true;
+        return st;
+    }
+    if (e.find("expired") != std::string::npos) {
+        st.title = L"License expired";
+        st.detail = L"Contact on Discord";
+        st.link = true;
+        return st;
+    }
+    if (e.find("no active license") != std::string::npos) {
+        st.title = L"No active license";
+        st.detail = L"Contact on Discord";
+        st.link = true;
+        return st;
+    }
+    if (e.find("account") != std::string::npos) {
+        st.title = L"Account unavailable";
+        st.detail = L"Contact on Discord";
+        st.link = true;
+        return st;
+    }
+    st.title = L"Activation failed";
+    st.detail = L"Contact on Discord";
+    st.link = true;
+    return st;
 }
 
 static HFONT make_px_font(int px, LONG weight) {
@@ -170,49 +219,282 @@ static HFONT make_px_font(int px, LONG weight) {
                        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 }
 
-static COLORREF gradient_color(int y, int h) {
-    if (h <= 1) return kBgTop;
-    int t = y < 0 ? 0 : (y > h - 1 ? h - 1 : y);
-    int r = GetRValue(kBgTop) + (GetRValue(kBgBottom) - GetRValue(kBgTop)) * t / (h - 1);
-    int g = GetGValue(kBgTop) + (GetGValue(kBgBottom) - GetGValue(kBgTop)) * t / (h - 1);
-    int b = GetBValue(kBgTop) + (GetBValue(kBgBottom) - GetBValue(kBgTop)) * t / (h - 1);
-    return RGB(r, g, b);
+// ── Anti-aliased canvas helpers (32-bpp DIB, row-major, BGRA) ───────────────
+
+static inline float clamp01f(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+
+static inline void blend_px(uint8_t* p, float r, float g, float b, float a) {
+    if (a <= 0.0f) return;
+    if (a > 1.0f) a = 1.0f;
+    p[0] = (uint8_t)((float)p[0] + (b - (float)p[0]) * a + 0.5f);
+    p[1] = (uint8_t)((float)p[1] + (g - (float)p[1]) * a + 0.5f);
+    p[2] = (uint8_t)((float)p[2] + (r - (float)p[2]) * a + 0.5f);
+    p[3] = 0;
 }
 
-static void fill_round_rect(HDC dc, int x, int y, int w, int h, int r, COLORREF fill) {
-    HBRUSH br = CreateSolidBrush(fill);
-    HPEN pen = CreatePen(PS_NULL, 0, 0);
-    HGDIOBJ ob = SelectObject(dc, br);
-    HGDIOBJ op = SelectObject(dc, pen);
-    RoundRect(dc, x, y, x + w, y + h, r * 2, r * 2);
-    SelectObject(dc, op);
-    SelectObject(dc, ob);
-    DeleteObject(br);
-    DeleteObject(pen);
+static inline float sdf_rr(float px, float py, float x, float y, float w, float h, float r) {
+    float hx = w * 0.5f, hy = h * 0.5f;
+    if (r > hx) r = hx;
+    if (r > hy) r = hy;
+    if (r < 0.0f) r = 0.0f;
+    float qx = fabsf(px - (x + hx)) - (hx - r);
+    float qy = fabsf(py - (y + hy)) - (hy - r);
+    float ax = qx > 0.0f ? qx : 0.0f;
+    float ay = qy > 0.0f ? qy : 0.0f;
+    float m = qx > qy ? qx : qy;
+    if (m > 0.0f) m = 0.0f;
+    return sqrtf(ax * ax + ay * ay) + m - r;
 }
 
-static void stroke_round_rect(HDC dc, int x, int y, int w, int h, int r, COLORREF color, int thick) {
-    if (thick < 1) thick = 1;
-    HPEN pen = CreatePen(PS_SOLID, thick, color);
-    HGDIOBJ op = SelectObject(dc, pen);
-    HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    RoundRect(dc, x, y, x + w, y + h, r * 2, r * 2);
-    SelectObject(dc, ob);
-    SelectObject(dc, op);
-    DeleteObject(pen);
+// Filled rounded rectangle with a vertical gradient and alpha, 1-px box AA.
+static void fill_rr_aa(uint8_t* px, int W, int H, float x, float y, float w, float h, float r,
+                       COLORREF cTop, COLORREF cBot, float alpha) {
+    if (w <= 0.0f || h <= 0.0f || alpha <= 0.0f) return;
+    float ht = 0.5f + 1.0f;
+    int x0 = (int)floorf(x - ht), y0 = (int)floorf(y - ht);
+    int x1 = (int)ceilf(x + w + ht) + 1, y1 = (int)ceilf(y + h + ht) + 1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > W) x1 = W;
+    if (y1 > H) y1 = H;
+    float tr = (float)GetRValue(cTop), tg = (float)GetGValue(cTop), tb = (float)GetBValue(cTop);
+    float br = (float)GetRValue(cBot), bg = (float)GetGValue(cBot), bb = (float)GetBValue(cBot);
+    for (int iy = y0; iy < y1; iy++) {
+        float fy = (float)iy + 0.5f;
+        float t = clamp01f((fy - y) / h);
+        float cr = tr + (br - tr) * t, cg = tg + (bg - tg) * t, cb = tb + (bb - tb) * t;
+        uint8_t* row = px + (size_t)iy * W * 4;
+        for (int ix = x0; ix < x1; ix++) {
+            float cov = clamp01f(0.5f - sdf_rr((float)ix + 0.5f, fy, x, y, w, h, r));
+            if (cov > 0.0f) blend_px(row + (size_t)ix * 4, cr, cg, cb, cov * alpha);
+        }
+    }
 }
 
-static void fill_circle(HDC dc, int cx, int cy, int r, COLORREF fill) {
-    HBRUSH br = CreateSolidBrush(fill);
-    HPEN pen = CreatePen(PS_NULL, 0, 0);
-    HGDIOBJ ob = SelectObject(dc, br);
-    HGDIOBJ op = SelectObject(dc, pen);
-    Ellipse(dc, cx - r, cy - r, cx + r + 1, cy + r + 1);
-    SelectObject(dc, op);
-    SelectObject(dc, ob);
-    DeleteObject(br);
-    DeleteObject(pen);
+// Rounded-rectangle outline centered on the given rect, 1-px AA.
+static void stroke_rr_aa(uint8_t* px, int W, int H, float x, float y, float w, float h, float r,
+                         float thick, COLORREF cTop, COLORREF cBot, float aTop, float aBot) {
+    if (thick <= 0.0f || w <= 0.0f || h <= 0.0f) return;
+    float ht = thick * 0.5f;
+    int x0 = (int)floorf(x - ht - 0.5f) - 1, y0 = (int)floorf(y - ht - 0.5f) - 1;
+    int x1 = (int)ceilf(x + w + ht + 0.5f) + 1, y1 = (int)ceilf(y + h + ht + 0.5f) + 1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > W) x1 = W;
+    if (y1 > H) y1 = H;
+    float tr = (float)GetRValue(cTop), tg = (float)GetGValue(cTop), tb = (float)GetBValue(cTop);
+    float br = (float)GetRValue(cBot), bg = (float)GetGValue(cBot), bb = (float)GetBValue(cBot);
+    for (int iy = y0; iy < y1; iy++) {
+        float fy = (float)iy + 0.5f;
+        float t = clamp01f((fy - y) / h);
+        float cr = tr + (br - tr) * t, cg = tg + (bg - tg) * t, cb = tb + (bb - tb) * t;
+        float aa = aTop + (aBot - aTop) * t;
+        if (aa <= 0.0f) continue;
+        uint8_t* row = px + (size_t)iy * W * 4;
+        for (int ix = x0; ix < x1; ix++) {
+            float d = sdf_rr((float)ix + 0.5f, fy, x, y, w, h, r);
+            float cov = clamp01f(0.5f - (fabsf(d) - ht));
+            if (cov > 0.0f) blend_px(row + (size_t)ix * 4, cr, cg, cb, cov * aa);
+        }
+    }
 }
+
+// Soft outer halo around a rounded rectangle (quadratic falloff).
+static void glow_rr_aa(uint8_t* px, int W, int H, float x, float y, float w, float h, float r,
+                       float spread, COLORREF c, float maxAlpha) {
+    if (spread <= 0.0f || maxAlpha <= 0.0f) return;
+    int x0 = (int)floorf(x - spread - 1.0f), y0 = (int)floorf(y - spread - 1.0f);
+    int x1 = (int)ceilf(x + w + spread + 1.0f), y1 = (int)ceilf(y + h + spread + 1.0f);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > W) x1 = W;
+    if (y1 > H) y1 = H;
+    float cr = (float)GetRValue(c), cg = (float)GetGValue(c), cb = (float)GetBValue(c);
+    for (int iy = y0; iy < y1; iy++) {
+        float fy = (float)iy + 0.5f;
+        uint8_t* row = px + (size_t)iy * W * 4;
+        for (int ix = x0; ix < x1; ix++) {
+            float d = sdf_rr((float)ix + 0.5f, fy, x, y, w, h, r);
+            if (d >= spread) continue;
+            float t = clamp01f(1.0f - d / spread);
+            t *= t;
+            blend_px(row + (size_t)ix * 4, cr, cg, cb, t * maxAlpha);
+        }
+    }
+}
+
+static void fill_circle_aa(uint8_t* px, int W, int H, float cx, float cy, float rad,
+                           COLORREF cTop, COLORREF cBot, float alpha) {
+    if (rad <= 0.0f || alpha <= 0.0f) return;
+    int x0 = (int)floorf(cx - rad) - 1, y0 = (int)floorf(cy - rad) - 1;
+    int x1 = (int)ceilf(cx + rad) + 1, y1 = (int)ceilf(cy + rad) + 1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > W) x1 = W;
+    if (y1 > H) y1 = H;
+    float tr = (float)GetRValue(cTop), tg = (float)GetGValue(cTop), tb = (float)GetBValue(cTop);
+    float br = (float)GetRValue(cBot), bg = (float)GetGValue(cBot), bb = (float)GetBValue(cBot);
+    for (int iy = y0; iy < y1; iy++) {
+        float fy = (float)iy + 0.5f;
+        float t = clamp01f((fy - (cy - rad)) / (2.0f * rad));
+        float cr = tr + (br - tr) * t, cg = tg + (bg - tg) * t, cb = tb + (bb - tb) * t;
+        uint8_t* row = px + (size_t)iy * W * 4;
+        for (int ix = x0; ix < x1; ix++) {
+            float dx = (float)ix + 0.5f - cx, dy = fy - cy;
+            float d = sqrtf(dx * dx + dy * dy) - rad;
+            float cov = clamp01f(0.5f - d);
+            if (cov > 0.0f) blend_px(row + (size_t)ix * 4, cr, cg, cb, cov * alpha);
+        }
+    }
+}
+
+// Capsule line with 1-px AA.
+static void line_aa(uint8_t* px, int W, int H, float x0, float y0, float x1, float y1,
+                    float thick, COLORREF c, float alpha) {
+    float dx = x1 - x0, dy = y1 - y0;
+    float len2 = dx * dx + dy * dy;
+    if (len2 < 1e-4f) return;
+    float ht = thick * 0.5f;
+    int bx0 = (int)floorf(fminf(x0, x1) - ht - 0.5f) - 1, by0 = (int)floorf(fminf(y0, y1) - ht - 0.5f) - 1;
+    int bx1 = (int)ceilf(fmaxf(x0, x1) + ht + 0.5f) + 1, by1 = (int)ceilf(fmaxf(y0, y1) + ht + 0.5f) + 1;
+    if (bx0 < 0) bx0 = 0;
+    if (by0 < 0) by0 = 0;
+    if (bx1 > W) bx1 = W;
+    if (by1 > H) by1 = H;
+    float cr = (float)GetRValue(c), cg = (float)GetGValue(c), cb = (float)GetBValue(c);
+    for (int iy = by0; iy < by1; iy++) {
+        float fy = (float)iy + 0.5f;
+        uint8_t* row = px + (size_t)iy * W * 4;
+        for (int ix = bx0; ix < bx1; ix++) {
+            float fx = (float)ix + 0.5f;
+            float t = ((fx - x0) * dx + (fy - y0) * dy) / len2;
+            if (t < 0.0f) t = 0.0f;
+            else if (t > 1.0f) t = 1.0f;
+            float qx = x0 + dx * t - fx, qy = y0 + dy * t - fy;
+            float d = sqrtf(qx * qx + qy * qy) - ht;
+            float cov = clamp01f(0.5f - d);
+            if (cov > 0.0f) blend_px(row + (size_t)ix * 4, cr, cg, cb, cov * alpha);
+        }
+    }
+}
+
+// 1-px horizontal hairline with alpha ramping from a0 (left) to a1 (right).
+static void hline_grad_aa(uint8_t* px, int W, int H, float x0, float x1, float y,
+                          float r, float g, float b, float a0, float a1) {
+    if (x1 <= x0) return;
+    int bx0 = (int)floorf(x0), bx1 = (int)ceilf(x1);
+    int iy = (int)floorf(y);
+    if (bx0 < 0) bx0 = 0;
+    if (bx1 > W) bx1 = W;
+    if (iy < 0 || iy >= H) return;
+    uint8_t* row = px + (size_t)iy * W * 4;
+    for (int ix = bx0; ix < bx1; ix++) {
+        float fx = (float)ix + 0.5f;
+        float t = clamp01f((fx - x0) / (x1 - x0));
+        float a = a0 + (a1 - a0) * t;
+        float cov = clamp01f(0.5f - fabsf((float)iy + 0.5f - (y + 0.5f))); // 1-px crisp row
+        if (cov <= 0.0f) continue;
+        float edge = clamp01f(0.5f - fmaxf(x0 - fx, fx - x1)); // fade the caps
+        blend_px(row + (size_t)ix * 4, r, g, b, a * edge);
+    }
+}
+
+// Lacquered black background: deep base gradient, overhead light pool, two
+// diagonal gloss streaks and a soft vignette. Deterministic per pixel so child
+// controls can repaint the exact same colours under their rounded corners.
+static void bg_pixel(int x, int y, int W, int H, float& outR, float& outG, float& outB) {
+    float fx = (float)x + 0.5f, fy = (float)y + 0.5f;
+    float u = W > 1 ? fx / (float)W : 0.0f;
+    float v = H > 1 ? fy / (float)H : 0.0f;
+
+    // base: warm-black top fading into deep black
+    float tv = v * v * (3.0f - 2.0f * v);
+    float r = 12.0f + (4.0f - 12.0f) * tv;
+    float g = 12.0f + (4.0f - 12.0f) * tv;
+    float b = 16.0f + (6.0f - 16.0f) * tv;
+
+    // soft overhead light pool (top-left)
+    {
+        float dx = (fx - W * 0.30f) / (W * 0.62f);
+        float dy = (fy + H * 0.18f) / (H * 0.72f);
+        float q = dx * dx + dy * dy;
+        if (q < 1.0f) {
+            float wgt = 1.0f - q;
+            wgt = wgt * wgt * (3.0f - 2.0f * wgt);
+            float add = wgt * 28.0f;
+            r += add * 0.93f;
+            g += add * 0.96f;
+            b += add * 1.09f;
+        }
+    }
+    // diagonal lacquer streaks (thin sweep + broad soft sheen)
+    {
+        float s = fx * 0.40f + fy;
+        float fade = 1.0f - v;
+        if (fade < 0.0f) fade = 0.0f;
+        fade *= fade;
+        float d1 = (s - W * 0.34f) / 88.0f;
+        float d2 = (s - W * 0.34f - 150.0f) / 20.0f;
+        float band = expf(-d1 * d1) * 8.5f + expf(-d2 * d2) * 5.0f;
+        float add = band * fade;
+        r += add * 0.91f;
+        g += add * 0.95f;
+        b += add * 1.11f;
+    }
+    // gentle vignette toward the edges
+    {
+        float nx = u * 2.0f - 1.0f, ny = v * 2.0f - 1.0f;
+        float vig = 1.0f - 0.15f * (nx * nx * 0.55f + ny * ny * 0.35f);
+        r *= vig;
+        g *= vig;
+        b *= vig;
+    }
+    // soft inward falloff at the window edges: blends the silhouette without
+    // any hard rim line or dither grain along the sides
+    {
+        float ex = fx < (float)W - fx ? fx : (float)W - fx;
+        float ey = fy < (float)H - fy ? fy : (float)H - fy;
+        float e = ex < ey ? ex : ey;
+        float edge = clamp01f(e / 22.0f);
+        float f = 0.78f + 0.22f * (edge * edge * (3.0f - 2.0f * edge));
+        r *= f;
+        g *= f;
+        b *= f;
+    }
+    outR = r;
+    outG = g;
+    outB = b;
+}
+
+static inline void bg_pixel_u8(int x, int y, int W, int H, uint8_t& r, uint8_t& g, uint8_t& b) {
+    float fr, fg, fb;
+    bg_pixel(x, y, W, H, fr, fg, fb);
+    if (fr < 0.0f) fr = 0.0f;
+    if (fr > 255.0f) fr = 255.0f;
+    if (fg < 0.0f) fg = 0.0f;
+    if (fg > 255.0f) fg = 255.0f;
+    if (fb < 0.0f) fb = 0.0f;
+    if (fb > 255.0f) fb = 255.0f;
+    r = (uint8_t)(fr + 0.5f);
+    g = (uint8_t)(fg + 0.5f);
+    b = (uint8_t)(fb + 0.5f);
+}
+
+static void paint_gloss_bg(uint8_t* px, int W, int H) {
+    for (int y = 0; y < H; y++) {
+        uint8_t* row = px + (size_t)y * W * 4;
+        for (int x = 0; x < W; x++) {
+            uint8_t r8, g8, b8;
+            bg_pixel_u8(x, y, W, H, r8, g8, b8);
+            row[(size_t)x * 4 + 0] = b8;
+            row[(size_t)x * 4 + 1] = g8;
+            row[(size_t)x * 4 + 2] = r8;
+            row[(size_t)x * 4 + 3] = 0;
+        }
+    }
+}
+
+// ── Text helpers ────────────────────────────────────────────────────────────
 
 static void draw_text_line(HDC dc, HFONT font, COLORREF color, int x, int y, const wchar_t* text) {
     HGDIOBJ of = SelectObject(dc, font);
@@ -222,19 +504,28 @@ static void draw_text_line(HDC dc, HFONT font, COLORREF color, int x, int y, con
     SelectObject(dc, of);
 }
 
-static int draw_tracked_text(HDC dc, HFONT font, COLORREF color, int x, int y, const wchar_t* text, int extra) {
+static int draw_tracked_text(HDC dc, HFONT font, COLORREF color, int x, int y, const wchar_t* text, float extra) {
     HGDIOBJ of = SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, color);
-    int cx = x;
+    float cx = (float)x;
     for (const wchar_t* p = text; *p; p++) {
-        TextOutW(dc, cx, y, p, 1);
+        TextOutW(dc, (int)floorf(cx + 0.5f), y, p, 1);
         SIZE sz{};
         GetTextExtentPoint32W(dc, p, 1, &sz);
-        cx += sz.cx + extra;
+        cx += (float)sz.cx + extra;
     }
     SelectObject(dc, of);
-    return cx - x;
+    return (int)floorf(cx - (float)x + 0.5f);
+}
+
+static void measure_text(HDC dc, HFONT font, const wchar_t* text, SIZE* sz) {
+    sz->cx = 0;
+    sz->cy = 0;
+    if (!text || !*text) return;
+    HGDIOBJ of = SelectObject(dc, font);
+    GetTextExtentPoint32W(dc, text, (int)wcslen(text), sz);
+    SelectObject(dc, of);
 }
 
 // White-on-transparent brand mark: area-averaged from the embedded coverage map
@@ -397,6 +688,7 @@ static void paint_button(HWND hwnd, const BtnData* bd) {
     int W = rc.right, H = rc.bottom;
     if (W <= 0 || H <= 0) { EndPaint(hwnd, &ps); return; }
     int dpi = bd ? bd->dpi : 96;
+    float scale = (float)dpi / 96.0f;
     int p = btn_pad(bd);
 
     BITMAPINFO bi{};
@@ -410,7 +702,7 @@ static void paint_button(HWND hwnd, const BtnData* bd) {
     HDC mem = CreateCompatibleDC(dc);
     HBITMAP bmp = mem ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
     if (!mem || !bmp || !bits) {
-        HBRUSH b = CreateSolidBrush(kBgBottom);
+        HBRUSH b = CreateSolidBrush(RGB(6, 6, 8));
         FillRect(dc, &rc, b);
         DeleteObject(b);
         if (bmp) DeleteObject(bmp);
@@ -419,57 +711,69 @@ static void paint_button(HWND hwnd, const BtnData* bd) {
         return;
     }
     HGDIOBJ oldbmp = SelectObject(mem, bmp);
+    uint8_t* px = (uint8_t*)bits;
 
-    // Corners show the parent's vertical gradient, so match it row by row.
-    int off_y = 0, parent_h = 1;
+    // Corners show the parent's glossy background, so reproduce it per pixel.
+    int off_x = 0, off_y = 0, parent_w = 1, parent_h = 1;
     HWND parent = GetParent(hwnd);
     if (parent) {
         RECT prc{};
         GetClientRect(parent, &prc);
+        parent_w = prc.right > 0 ? prc.right : 1;
         parent_h = prc.bottom > 0 ? prc.bottom : 1;
-        POINT org{0, 0};
+        POINT org{ 0, 0 };
         MapWindowPoints(hwnd, parent, &org, 1);
+        off_x = org.x;
         off_y = org.y;
     }
-    uint8_t* px = (uint8_t*)bits;
     for (int y = 0; y < H; y++) {
-        COLORREF c = gradient_color(off_y + y, parent_h);
         uint8_t* row = px + (size_t)y * W * 4;
         for (int x = 0; x < W; x++) {
-            row[x * 4 + 0] = GetBValue(c);
-            row[x * 4 + 1] = GetGValue(c);
-            row[x * 4 + 2] = GetRValue(c);
-            row[x * 4 + 3] = 0;
+            uint8_t r8, g8, b8;
+            bg_pixel_u8(off_x + x, off_y + y, parent_w, parent_h, r8, g8, b8);
+            row[(size_t)x * 4 + 0] = b8;
+            row[(size_t)x * 4 + 1] = g8;
+            row[(size_t)x * 4 + 2] = r8;
+            row[(size_t)x * 4 + 3] = 0;
         }
     }
 
-    int vx = p, vy = p, vw = W - 2 * p, vh = H - 2 * p;
-    int radius = MulDiv(10, dpi, 96);
+    float vx = (float)p, vy = (float)p, vw = (float)(W - 2 * p), vh = (float)(H - 2 * p);
+    float radius = 9.0f * scale;
     bool enabled = IsWindowEnabled(hwnd) != FALSE;
     bool primary = bd && bd->kind == BTN_KIND_PRIMARY;
-    bool hover = bd && bd->hover;
-    bool pressed = bd && bd->pressed;
-    COLORREF bg, fg, line = 0;
-    bool has_line = false;
+    bool hover = bd && bd->hover && enabled;
+    bool pressed = bd && bd->pressed && enabled;
+    COLORREF fg;
     if (primary) {
-        if (!enabled) { bg = RGB(30, 30, 37); fg = RGB(98, 98, 110); }
-        else if (pressed) { bg = RGB(204, 204, 212); fg = RGB(10, 10, 12); }
-        else if (hover) { bg = RGB(255, 255, 255); fg = RGB(10, 10, 12); }
-        else { bg = RGB(241, 241, 245); fg = RGB(10, 10, 12); }
-    } else {
-        has_line = true;
-        if (!enabled) { bg = RGB(16, 16, 21); fg = RGB(96, 96, 108); line = RGB(30, 30, 38); }
-        else {
-            bg = pressed ? RGB(15, 15, 20) : (hover ? RGB(27, 27, 34) : RGB(21, 21, 27));
-            fg = RGB(224, 224, 232);
-            line = hover ? RGB(60, 60, 73) : RGB(45, 45, 56);
+        if (!enabled) {
+            fill_rr_aa(px, W, H, vx, vy, vw, vh, radius, RGB(28, 28, 34), RGB(21, 21, 27), 1.0f);
+            stroke_rr_aa(px, W, H, vx + 0.5f, vy + 0.5f, vw - 1.0f, vh - 1.0f, radius - 0.5f, 1.0f,
+                         RGB(54, 54, 64), RGB(34, 34, 42), 0.85f, 0.85f);
+            fg = RGB(94, 94, 108);
+        } else {
+            COLORREF ct, cb;
+            if (pressed) { ct = RGB(206, 206, 216); cb = RGB(186, 186, 198); }
+            else if (hover) { ct = RGB(255, 255, 255); cb = RGB(234, 234, 241); }
+            else { ct = RGB(248, 248, 251); cb = RGB(214, 214, 223); }
+            fill_rr_aa(px, W, H, vx, vy, vw, vh, radius, ct, cb, 1.0f);
+            stroke_rr_aa(px, W, H, vx + 0.5f, vy + 0.5f, vw - 1.0f, vh - 1.0f, radius - 0.5f, 1.0f,
+                         RGB(255, 255, 255), RGB(160, 160, 172), pressed ? 0.25f : 0.55f,
+                         pressed ? 0.20f : 0.35f);
+            fg = RGB(9, 9, 12);
         }
+    } else {
+        if (enabled && (hover || pressed)) {
+            fill_rr_aa(px, W, H, vx, vy, vw, vh, radius, RGB(255, 255, 255), RGB(255, 255, 255),
+                       pressed ? 0.09f : 0.055f);
+        }
+        fg = !enabled ? RGB(72, 72, 86)
+                      : (pressed ? RGB(238, 238, 244) : (hover ? RGB(248, 248, 252) : RGB(182, 182, 196)));
     }
-    fill_round_rect(mem, vx, vy, vw, vh, radius, bg);
-    if (has_line) stroke_round_rect(mem, vx, vy, vw, vh, radius, line, MulDiv(1, dpi, 96));
     if (enabled && bd && bd->focused) {
-        int g = MulDiv(3, dpi, 96);
-        stroke_round_rect(mem, vx - g, vy - g, vw + 2 * g, vh + 2 * g, radius + g, kFocusRing, MulDiv(2, dpi, 96));
+        float g = 4.0f * scale;
+        stroke_rr_aa(px, W, H, vx - g, vy - g, vw + 2.0f * g, vh + 2.0f * g, radius + g, 1.0f * scale,
+                     RGB(255, 255, 255), RGB(255, 255, 255), 0.50f, 0.50f);
     }
 
     wchar_t label[64]{};
@@ -478,7 +782,7 @@ static void paint_button(HWND hwnd, const BtnData* bd) {
     HGDIOBJ of = SelectObject(mem, font);
     SetBkMode(mem, TRANSPARENT);
     SetTextColor(mem, fg);
-    RECT tr{ vx, vy, vx + vw, vy + vh };
+    RECT tr{ p, p, W - p, H - p };
     DrawTextW(mem, label, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(mem, of);
 
@@ -640,10 +944,31 @@ static LRESULT CALLBACK act_edit_subproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
     return r;
 }
 
-static void ui_set_status(ActivationUi* ui, const std::wstring& text, bool is_error) {
+// ── Dialog state ────────────────────────────────────────────────────────────
+
+static void ui_set_status(ActivationUi* ui, const ActivationStatus& st) {
     if (!ui) return;
-    ui->status_error = is_error;
-    ui->status_text = text;
+    ui->status_error = st.error;
+    ui->status_title = st.title;
+    ui->status_detail = st.detail;
+    ui->status_link = st.link && !st.detail.empty();
+    SetRectEmpty(&ui->status_link_rc);
+    ui->hover_hit = HIT_NONE;
+    if (ui->status_link && ui->hwnd) {
+        HDC dc = GetDC(ui->hwnd);
+        if (dc) {
+            auto S = [ui](int v) { return MulDiv(v, ui->dpi, 96); };
+            SIZE ts{}, ds{};
+            if (ui->hStatus) measure_text(dc, ui->hStatus, ui->status_title.c_str(), &ts);
+            if (ui->hStatusText) measure_text(dc, ui->hStatusText, ui->status_detail.c_str(), &ds);
+            int lx = S(kActMargin + 16) + ts.cx + S(10);
+            ui->status_link_rc.left = lx - S(3);
+            ui->status_link_rc.top = S(kStatusY - 4);
+            ui->status_link_rc.right = lx + ds.cx + S(3);
+            ui->status_link_rc.bottom = S(kStatusY + 20);
+            ReleaseDC(ui->hwnd, dc);
+        }
+    }
     if (ui->hwnd) InvalidateRect(ui->hwnd, nullptr, FALSE);
 }
 
@@ -697,7 +1022,11 @@ static void ui_start_activation(ActivationUi* ui) {
     std::wstring lic = trim_ws_w(raw);
     wipe_wstring(raw);
     if (lic.empty()) {
-        ui_set_status(ui, L"Inserisci la tua license key.", true);
+        ActivationStatus st;
+        st.error = true;
+        st.title = L"License key required";
+        st.detail = L"Enter your key to continue.";
+        ui_set_status(ui, st);
         SetFocus(ui->hEdit);
         return;
     }
@@ -705,7 +1034,11 @@ static void ui_start_activation(ActivationUi* ui) {
     ActivationJob* job = new (std::nothrow) ActivationJob();
     if (!job) {
         wipe_wstring(lic);
-        ui_set_status(ui, L"Memoria insufficiente. Riprova.", true);
+        ActivationStatus st;
+        st.error = true;
+        st.title = L"Out of memory";
+        st.detail = L"Close and try again.";
+        ui_set_status(ui, st);
         return;
     }
     if (ui->api) job->api = *ui->api;
@@ -719,13 +1052,22 @@ static void ui_start_activation(ActivationUi* ui) {
     if (!ui->hThread) {
         ui->job = nullptr;
         ui_free_job(job);
-        ui_set_status(ui, L"Impossibile avviare l'attivazione. Riprova.", true);
+        ActivationStatus st;
+        st.error = true;
+        st.title = L"Activation failed";
+        st.detail = L"Try again.";
+        ui_set_status(ui, st);
         return;
     }
 
     ui->busy = true;
-    SetWindowTextW(ui->hOk, L"Attivazione...");
-    ui_set_status(ui, L"Attivazione in corso...", false);
+    ui->hover_hit = HIT_NONE;
+    ui->pressed_hit = HIT_NONE;
+    SetWindowTextW(ui->hOk, L"Activating...");
+    ActivationStatus st;
+    st.error = false;
+    st.title = L"Activating license...";
+    ui_set_status(ui, st);
     EnableWindow(ui->hEdit, FALSE);
     EnableWindow(ui->hOk, FALSE);
     EnableWindow(ui->hCancel, FALSE);
@@ -754,14 +1096,22 @@ static void ui_finish_activation(ActivationUi* ui) {
     log_line("activation failed: stage=%s status=%d network=%d err=%s", ui->result.stage.c_str(),
              ui->result.http_status, ui->result.network ? 1 : 0,
              sanitize_log_text(ui->result.error.c_str()).c_str());
-    SetWindowTextW(ui->hOk, L"Attiva");
-    ui_set_status(ui, format_activation_error(ui->result), true);
+    SetWindowTextW(ui->hOk, L"Activate");
+    ui_set_status(ui, format_activation_error(ui->result));
     EnableWindow(ui->hEdit, TRUE);
     EnableWindow(ui->hCancel, TRUE);
     ui_update_ok(ui);
     InvalidateRect(ui->hwnd, nullptr, FALSE);
     SetFocus(ui->hEdit);
     SendMessageW(ui->hEdit, EM_SETSEL, 0, -1);
+}
+
+static int ui_hit_test(ActivationUi* ui, POINT pt) {
+    if (!ui || ui->busy) return HIT_NONE;
+    if (PtInRect(&ui->close_rc, pt)) return HIT_CLOSE;
+    if (ui->status_link && !IsRectEmpty(&ui->status_link_rc) && PtInRect(&ui->status_link_rc, pt))
+        return HIT_STATUS_LINK;
+    return HIT_NONE;
 }
 
 // ── Main dialog painting ────────────────────────────────────────────────────
@@ -775,6 +1125,7 @@ static void paint_activation(ActivationUi* ui) {
     int W = rc.right, H = rc.bottom;
     if (W <= 0 || H <= 0) { EndPaint(hwnd, &ps); return; }
     auto S = [ui](int v) { return MulDiv(v, ui->dpi, 96); };
+    float scale = (float)ui->dpi / 96.0f;
 
     BITMAPINFO bi{};
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -787,7 +1138,7 @@ static void paint_activation(ActivationUi* ui) {
     HDC mem = CreateCompatibleDC(dc);
     HBITMAP bmp = mem ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
     if (!mem || !bmp || !bits) {
-        HBRUSH b = CreateSolidBrush(kBgBottom);
+        HBRUSH b = CreateSolidBrush(RGB(6, 6, 8));
         FillRect(dc, &rc, b);
         DeleteObject(b);
         if (bmp) DeleteObject(bmp);
@@ -796,89 +1147,83 @@ static void paint_activation(ActivationUi* ui) {
         return;
     }
     HGDIOBJ oldbmp = SelectObject(mem, bmp);
-
     uint8_t* px = (uint8_t*)bits;
-    for (int y = 0; y < H; y++) {
-        COLORREF c = gradient_color(y, H);
-        uint8_t* row = px + (size_t)y * W * 4;
-        for (int x = 0; x < W; x++) {
-            row[x * 4 + 0] = GetBValue(c);
-            row[x * 4 + 1] = GetGValue(c);
-            row[x * 4 + 2] = GetRValue(c);
-            row[x * 4 + 3] = 0;
-        }
-    }
 
-    // Window outline
-    stroke_round_rect(mem, 0, 0, W, H, S(14), kBorderCol, 1);
+    // Text measurements (needed before drawing the AA shapes)
+    SIZE titleSz{}, detailSz{};
+    if (!ui->status_title.empty() && ui->hStatus)
+        measure_text(mem, ui->hStatus, ui->status_title.c_str(), &titleSz);
+    if (!ui->status_detail.empty() && ui->hStatusText)
+        measure_text(mem, ui->hStatusText, ui->status_detail.c_str(), &detailSz);
 
-    // Header: brand mark, wordmark, tagline, close button
-    draw_logo_alpha(mem, S(36), S(30), S(54), S(52));
-    draw_tracked_text(mem, ui->hWord, kTextCol, S(106), S(27), L"VOID", S(3));
-    draw_tracked_text(mem, ui->hTag, kTextTag, S(107), S(60), L"ATTIVAZIONE", S(2));
+    // 1. Glossy black background (soft edge falloff, no rim stroke)
+    paint_gloss_bg(px, W, H);
 
-    {
-        int cx = (ui->close_rc.left + ui->close_rc.right) / 2;
-        int cy = (ui->close_rc.top + ui->close_rc.bottom) / 2;
-        if (ui->close_hover && !ui->busy) fill_circle(mem, cx, cy, S(15), RGB(27, 27, 34));
-        COLORREF xc = ui->busy ? RGB(64, 64, 76) : (ui->close_hover ? kTextCol : RGB(142, 142, 156));
-        int d = S(5);
-        HPEN pen = CreatePen(PS_SOLID, S(2), xc);
-        HGDIOBJ op = SelectObject(mem, pen);
-        MoveToEx(mem, cx - d, cy - d, nullptr);
-        LineTo(mem, cx + d + 1, cy + d + 1);
-        MoveToEx(mem, cx + d, cy - d, nullptr);
-        LineTo(mem, cx - d - 1, cy + d + 1);
-        SelectObject(mem, op);
-        DeleteObject(pen);
-    }
+    // 2. Header hairline
+    hline_grad_aa(px, W, H, (float)S(kActMargin), (float)(W - S(kActMargin)), (float)S(88),
+                  255.0f, 255.0f, 255.0f, 0.085f, 0.0f);
 
-    // Copy
-    draw_text_line(mem, ui->hHeading, kTextCol, S(36), S(112), L"Attiva Void su questo PC");
-    draw_text_line(mem, ui->hBody, kTextDim, S(36), S(157),
-                   L"Inserisci la tua license key per attivare Void su questo PC.");
-    draw_text_line(mem, ui->hBody, kTextDim, S(36), S(178),
-                   L"Verrà salvata sulla chiavetta Void e non ti verrà più chiesta.");
-
-    // License key label + field
-    draw_tracked_text(mem, ui->hLabel, kTextLabel, S(36), S(228), L"LICENSE KEY", S(2));
-    int fx = S(36), fy = S(250), fw = S(448), fh = S(48);
-    fill_round_rect(mem, fx, fy, fw, fh, S(10), kFieldBg);
+    // 3. License key field
+    int fx = ui->field_x, fy = ui->field_y, fw = ui->field_w, fh = ui->field_h;
     bool focus = ui->edit_focused && !ui->busy;
-    stroke_round_rect(mem, fx, fy, fw, fh, S(10), focus ? kFieldFocus : kFieldLine, S(1));
+    float fr = 9.0f * scale;
+    if (focus) glow_rr_aa(px, W, H, (float)fx, (float)fy, (float)fw, (float)fh, fr, 9.0f * scale,
+                          RGB(214, 214, 232), 0.11f);
+    fill_rr_aa(px, W, H, (float)fx, (float)fy, (float)fw, (float)fh, fr, kFieldBg, kFieldBg, 1.0f);
+    stroke_rr_aa(px, W, H, (float)fx + 0.5f, (float)fy + 0.5f, (float)fw - 1.0f, (float)fh - 1.0f,
+                 fr - 0.5f, focus ? 1.25f : 1.0f, focus ? kFieldFocus : kFieldLineTop,
+                 focus ? kFieldFocus : kFieldLineBot, 0.95f, 0.95f);
 
-    // Inline status / error
-    if (!ui->status_text.empty()) {
-        if (ui->status_error) {
-            int cx = S(44), cy = S(321), r = S(8);
-            fill_circle(mem, cx, cy, r, kErrDot);
-            HGDIOBJ ofb = SelectObject(mem, ui->hBang);
-            SetBkMode(mem, TRANSPARENT);
-            SetTextColor(mem, RGB(255, 255, 255));
-            RECT brc{ cx - r, cy - r, cx + r + 1, cy + r + 1 };
-            DrawTextW(mem, L"!", 1, &brc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            SelectObject(mem, ofb);
+    // 5. Close button hover disc + X
+    {
+        int ccx = (ui->close_rc.left + ui->close_rc.right) / 2;
+        int ccy = (ui->close_rc.top + ui->close_rc.bottom) / 2;
+        bool chov = (ui->hover_hit == HIT_CLOSE) && !ui->busy;
+        if (chov) {
+            float a = (ui->pressed_hit == HIT_CLOSE) ? 0.10f : 0.06f;
+            fill_circle_aa(px, W, H, (float)ccx, (float)ccy, 15.0f * scale,
+                           RGB(255, 255, 255), RGB(255, 255, 255), a);
+        }
+        COLORREF xc = ui->busy ? RGB(70, 70, 84) : (chov ? kTextCol : RGB(138, 138, 154));
+        float dd = 4.5f * scale;
+        line_aa(px, W, H, (float)ccx - dd, (float)ccy - dd, (float)ccx + dd, (float)ccy + dd,
+                1.5f * scale, xc, 1.0f);
+        line_aa(px, W, H, (float)ccx + dd, (float)ccy - dd, (float)ccx - dd, (float)ccy + dd,
+                1.5f * scale, xc, 1.0f);
+    }
 
-            HGDIOBJ of = SelectObject(mem, ui->hStatus);
-            SetBkMode(mem, TRANSPARENT);
-            SetTextColor(mem, kErrCol);
-            RECT tr{ S(60), S(310), S(36 + 448), S(310 + 42) };
-            DrawTextW(mem, ui->status_text.c_str(), (int)ui->status_text.size(), &tr,
-                      DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
-            SelectObject(mem, of);
-        } else {
-            HGDIOBJ of = SelectObject(mem, ui->hStatus);
-            SetBkMode(mem, TRANSPARENT);
-            SetTextColor(mem, RGB(170, 170, 182));
-            RECT tr{ S(36), S(310), S(36 + 448), S(310 + 42) };
-            DrawTextW(mem, ui->status_text.c_str(), (int)ui->status_text.size(), &tr,
-                      DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
-            SelectObject(mem, of);
+    // 6. Status dot + link underline
+    int rowY = S(kStatusY);
+    int titleX = S(kActMargin + 16);
+    int linkX = titleX + titleSz.cx + S(10);
+    bool statusShown = !ui->status_title.empty();
+    bool linkHov = ui->status_link && (ui->hover_hit == HIT_STATUS_LINK);
+    if (statusShown && ui->status_error) {
+        fill_circle_aa(px, W, H, (float)S(kActMargin + 6), (float)(rowY + S(8)), 2.5f * scale,
+                       RGB(255, 118, 122), RGB(226, 66, 74), 1.0f);
+        if (ui->status_link && linkHov && detailSz.cx > 0) {
+            float uy = (float)(rowY + detailSz.cy) - 2.0f * scale;
+            line_aa(px, W, H, (float)linkX, uy, (float)(linkX + detailSz.cx), uy, 1.0f * scale,
+                    kTextCol, 0.95f);
         }
     }
 
-    // Footer
-    draw_text_line(mem, ui->hFooter, kTextFaint, S(36), S(424), L"voidcheat.xyz");
+    // ── GDI text / logo layer ───────────────────────────────────────────────
+    draw_logo_alpha(mem, S(kActMargin), S(30), S(36), S(34));
+
+    draw_tracked_text(mem, ui->hLabel, kTextLabel, S(kActMargin + 2), S(203), L"LICENSE KEY", 1.5f * scale);
+
+    if (statusShown) {
+        if (ui->status_error) {
+            draw_text_line(mem, ui->hStatus, kErrCol, titleX, rowY, ui->status_title.c_str());
+            if (!ui->status_detail.empty()) {
+                COLORREF lc = ui->status_link ? (linkHov ? kTextCol : kLinkCol) : kTextDim;
+                draw_text_line(mem, ui->hStatusText, lc, linkX, rowY, ui->status_detail.c_str());
+            }
+        } else {
+            draw_text_line(mem, ui->hStatusText, kTextDim, S(kActMargin), rowY, ui->status_title.c_str());
+        }
+    }
 
     BitBlt(dc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
     SelectObject(mem, oldbmp);
@@ -903,13 +1248,19 @@ static LRESULT CALLBACK act_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HINSTANCE hi = ((CREATESTRUCTW*)lp)->hInstance;
         auto S = [ui](int v) { return MulDiv(v, ui->dpi, 96); };
         int W = S(kActW);
-        ui->close_rc.left = W - S(36 + 30);
-        ui->close_rc.top = S(28);
-        ui->close_rc.right = W - S(36);
-        ui->close_rc.bottom = S(58);
+        ui->field_x = S(kActMargin);
+        ui->field_y = S(kFieldY);
+        ui->field_w = S(kFieldW);
+        ui->field_h = S(kFieldH);
+        ui->close_rc.left = W - S(kActMargin + 30);
+        ui->close_rc.top = S(31);
+        ui->close_rc.right = W - S(kActMargin);
+        ui->close_rc.bottom = S(61);
 
-        int fieldY = S(250), fieldH = S(48), editH = S(22);
-        int editX = S(52), editY = fieldY + (fieldH - editH) / 2, editW = S(416);
+        int editH = S(20);
+        int editX = ui->field_x + S(14);
+        int editY = ui->field_y + (ui->field_h - editH) / 2;
+        int editW = ui->field_w - S(28);
         ui->hEdit = CreateWindowExW(0, L"EDIT", L"",
                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_LEFT | ES_AUTOHSCROLL,
                                     editX, editY, editW, editH, hwnd,
@@ -929,8 +1280,10 @@ static LRESULT CALLBACK act_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (b) SendMessageW(b, WM_SETFONT, (WPARAM)ui->hBtn, FALSE);
             return b;
         };
-        ui->hCancel = mkbtn(IDC_ACT_CANCEL, L"Annulla", BTN_KIND_SECONDARY, 234, 372, 110, 42);
-        ui->hOk = mkbtn(IDC_ACT_OK, L"Attiva", BTN_KIND_PRIMARY, 356, 372, 128, 42);
+        int okX = kActW - kActMargin - kBtnOkW;
+        int cancelX = okX - kBtnGap - kBtnCancelW;
+        ui->hCancel = mkbtn(IDC_ACT_CANCEL, L"Cancel", BTN_KIND_SECONDARY, cancelX, kBtnY, kBtnCancelW, kBtnH);
+        ui->hOk = mkbtn(IDC_ACT_OK, L"Activate", BTN_KIND_PRIMARY, okX, kBtnY, kBtnOkW, kBtnH);
         if (!ui->hOk || !ui->hCancel) return -1;
         if (ui->hIconBig) SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)ui->hIconBig);
         if (ui->hIconSmall) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)ui->hIconSmall);
@@ -948,7 +1301,7 @@ static LRESULT CALLBACK act_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (ui && (HWND)lp == ui->hEdit) {
             SetBkMode(hdc, OPAQUE);
             SetBkColor(hdc, kFieldBg);
-            SetTextColor(hdc, ui->busy ? RGB(150, 150, 162) : RGB(242, 242, 246));
+            SetTextColor(hdc, ui->busy ? RGB(118, 118, 132) : kFieldText);
             return (LRESULT)ui->hFieldBrush;
         }
         break;
@@ -964,11 +1317,11 @@ static LRESULT CALLBACK act_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_NCLBUTTONDBLCLK:
         return 0;
     case WM_SETCURSOR:
-        if (ui && (HWND)wp == hwnd && LOWORD(lp) == HTCLIENT && !ui->busy) {
+        if (ui && (HWND)wp == hwnd && LOWORD(lp) == HTCLIENT) {
             POINT pt{};
             GetCursorPos(&pt);
             ScreenToClient(hwnd, &pt);
-            if (PtInRect(&ui->close_rc, pt)) {
+            if (ui_hit_test(ui, pt) != HIT_NONE) {
                 SetCursor(LoadCursorW(nullptr, IDC_HAND));
                 return TRUE;
             }
@@ -977,45 +1330,56 @@ static LRESULT CALLBACK act_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEMOVE: {
         if (!ui) break;
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-        bool over = !ui->busy && PtInRect(&ui->close_rc, pt) != 0;
-        if (over != ui->close_hover) {
-            ui->close_hover = over;
+        int hit = ui_hit_test(ui, pt);
+        if (hit != ui->hover_hit) {
+            ui->hover_hit = hit;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
-        if (over || ui->close_pressed) {
+        if (hit != HIT_NONE || ui->pressed_hit != HIT_NONE) {
             TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
             TrackMouseEvent(&tme);
         }
         return 0;
     }
     case WM_MOUSELEAVE:
-        if (ui && ui->close_hover) {
-            ui->close_hover = false;
+        if (ui && ui->hover_hit != HIT_NONE) {
+            ui->hover_hit = HIT_NONE;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
     case WM_LBUTTONDOWN: {
-        if (!ui || ui->busy) return 0;
+        if (!ui) return 0;
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-        if (PtInRect(&ui->close_rc, pt)) {
-            ui->close_pressed = true;
+        int hit = ui_hit_test(ui, pt);
+        if (hit != HIT_NONE) {
+            ui->pressed_hit = hit;
+            ui->hover_hit = hit;
             SetCapture(hwnd);
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
     }
     case WM_LBUTTONUP: {
-        if (!ui || !ui->close_pressed) return 0;
-        ui->close_pressed = false;
+        if (!ui || ui->pressed_hit == HIT_NONE) return 0;
+        int was = ui->pressed_hit;
+        ui->pressed_hit = HIT_NONE;
         if (GetCapture() == hwnd) ReleaseCapture();
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        int hit = ui_hit_test(ui, pt);
+        ui->hover_hit = hit;
         InvalidateRect(hwnd, nullptr, FALSE);
-        if (!ui->busy && PtInRect(&ui->close_rc, pt)) ui_cancel(ui);
+        if (hit == was) {
+            if (was == HIT_CLOSE) {
+                ui_cancel(ui);
+            } else if (was == HIT_STATUS_LINK) {
+                ShellExecuteW(nullptr, L"open", kDiscordUrl, nullptr, nullptr, SW_SHOWNORMAL);
+            }
+        }
         return 0;
     }
     case WM_CAPTURECHANGED:
-        if (ui && ui->close_pressed) {
-            ui->close_pressed = false;
+        if (ui && ui->pressed_hit != HIT_NONE) {
+            ui->pressed_hit = HIT_NONE;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
@@ -1115,30 +1479,25 @@ static StagePromptResult prompt_license_activation(const ApiUrl& api, const std:
     ui.dpi = sysdpi >= 96 ? (int)sysdpi : 96;
     auto S = [&ui](int v) { return MulDiv(v, ui.dpi, 96); };
 
-    ui.hHeading = make_px_font(S(23), FW_SEMIBOLD);
-    ui.hBody = make_px_font(S(14), FW_NORMAL);
-    ui.hLabel = make_px_font(S(10), FW_SEMIBOLD);
-    ui.hEditFont = make_px_font(S(15), FW_NORMAL);
-    ui.hWord = make_px_font(S(22), FW_SEMIBOLD);
-    ui.hTag = make_px_font(S(10), FW_SEMIBOLD);
-    ui.hBtn = make_px_font(S(14), FW_SEMIBOLD);
-    ui.hFooter = make_px_font(S(11), FW_NORMAL);
-    ui.hStatus = make_px_font(S(13), FW_NORMAL);
-    ui.hBang = make_px_font(S(11), FW_BOLD);
+    ui.hLabel = make_px_font(S(9), FW_SEMIBOLD);
+    ui.hEditFont = make_px_font(S(13), FW_NORMAL);
+    ui.hBtn = make_px_font(S(13), FW_SEMIBOLD);
+    ui.hStatus = make_px_font(S(12), FW_SEMIBOLD);
+    ui.hStatusText = make_px_font(S(12), FW_NORMAL);
     ui.hFieldBrush = CreateSolidBrush(kFieldBg);
     ui.hIconBig = make_logo_icon(S(48));
     ui.hIconSmall = make_logo_icon(S(16));
 
     auto cleanup = [&]() {
-        HFONT fonts[] = { ui.hHeading, ui.hBody, ui.hLabel, ui.hEditFont, ui.hWord,
-                          ui.hTag, ui.hBtn, ui.hFooter, ui.hStatus, ui.hBang };
+        HFONT fonts[] = { ui.hLabel, ui.hEditFont, ui.hBtn,
+                          ui.hStatus, ui.hStatusText };
         for (HFONT f : fonts) if (f) DeleteObject(f);
         if (ui.hFieldBrush) DeleteObject(ui.hFieldBrush);
         if (ui.hIconBig) DestroyIcon(ui.hIconBig);
         if (ui.hIconSmall) DestroyIcon(ui.hIconSmall);
     };
-    if (!ui.hHeading || !ui.hBody || !ui.hLabel || !ui.hEditFont || !ui.hWord || !ui.hTag ||
-        !ui.hBtn || !ui.hFooter || !ui.hStatus || !ui.hBang || !ui.hFieldBrush) {
+    if (!ui.hLabel || !ui.hEditFont || !ui.hBtn ||
+        !ui.hStatus || !ui.hStatusText || !ui.hFieldBrush) {
         cleanup();
         out.ui_error = true;
         return out;
@@ -1186,12 +1545,12 @@ static StagePromptResult prompt_license_activation(const ApiUrl& api, const std:
     int x = wa.left + ((wa.right - wa.left) - W) / 2;
     int y = wa.top + ((wa.bottom - wa.top) - H) / 2;
 
-    HWND hwnd = CreateWindowExW(exStyle, kActClass, L"Void - Attivazione", style, x, y, W, H,
+    HWND hwnd = CreateWindowExW(exStyle, kActClass, L"Void - Activation", style, x, y, W, H,
                                 nullptr, nullptr, hi, &ui);
     if (!hwnd) {
         out.ui_error = true;
     } else {
-        apply_window_corners(hwnd, W, H, S(14));
+        apply_window_corners(hwnd, W, H, S(10));
         ShowWindow(hwnd, SW_SHOWNORMAL);
         UpdateWindow(hwnd);
         SetForegroundWindow(hwnd);
@@ -1319,7 +1678,8 @@ static void wipe_and_delete_file(const std::wstring& path) {
     if (path_exists(path)) MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
 }
 
-static bool run_plain_client(const uint8_t* data, size_t size, int& out_exit, DWORD& out_err) {
+static bool run_plain_client(const uint8_t* data, size_t size, const std::string& profile_json,
+                             int& out_exit, DWORD& out_err) {
     out_err = 0;
     out_exit = -1;
     std::wstring path;
@@ -1334,15 +1694,28 @@ static bool run_plain_client(const uint8_t* data, size_t size, int& out_exit, DW
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
+    // Hand the account profile to the client through the inherited environment
+    // so the menu widget never needs to read the USB or call the API itself.
+    const bool pass_profile = !profile_json.empty();
+    bool env_ok = true;
+    if (pass_profile) {
+        if (!SetEnvironmentVariableW(kProfileEnvVar, to_wide(profile_json).c_str())) {
+            env_ok = false;
+            log_line("profile env set failed: %lu", (unsigned long)GetLastError());
+        }
+    }
     BOOL ok = CreateProcessW(path.c_str(), cmd_buf.data(), nullptr, nullptr, FALSE, 0,
                              nullptr, work_dir.c_str(), &si, &pi);
+    DWORD create_err = ok ? 0 : GetLastError();
+    if (pass_profile) SetEnvironmentVariableW(kProfileEnvVar, nullptr);
     if (!ok) {
-        out_err = GetLastError();
+        out_err = create_err;
         log_line("CreateProcessW(%s) failed: %lu", to_utf8(path).c_str(), (unsigned long)out_err);
         wipe_and_delete_file(path);
         return false;
     }
-    log_line("client started pid=%lu path=%s", (unsigned long)pi.dwProcessId, to_utf8(path).c_str());
+    log_line("client started pid=%lu path=%s profile_env=%d", (unsigned long)pi.dwProcessId,
+             to_utf8(path).c_str(), (pass_profile && env_ok) ? 1 : 0);
     CloseHandle(pi.hThread);
     DWORD wr = WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 0;
@@ -1354,7 +1727,8 @@ static bool run_plain_client(const uint8_t* data, size_t size, int& out_exit, DW
     return true;
 }
 
-static int decrypt_and_run(std::vector<uint8_t>& blob, const std::string& version) {
+static int decrypt_and_run(std::vector<uint8_t>& blob, const std::string& version,
+                           const std::string& profile_json) {
     log_line("decrypting release %s (%zu bytes)", version.c_str(), blob.size());
     uint8_t* plain = nullptr;
     uint32_t plain_size = 0;
@@ -1368,7 +1742,7 @@ static int decrypt_and_run(std::vector<uint8_t>& blob, const std::string& versio
     }
     int exit_code = -1;
     DWORD launch_err = 0;
-    bool launched = run_plain_client(plain, plain_size, exit_code, launch_err);
+    bool launched = run_plain_client(plain, plain_size, profile_json, exit_code, launch_err);
     secure_zero(blob.data(), blob.size());
     blob.clear();
     if (!launched) {
@@ -1541,8 +1915,9 @@ static int run_stage(int argc, wchar_t** argv) {
         return stage_fail(4, L"Impossibile contattare il server Void.\nControlla la connessione e riprova tra qualche minuto.");
     }
 
-    log_line("manifest: version=%s size=%llu sha=%s min_stage=%s", mf.version.c_str(),
-             (unsigned long long)mf.size, mf.sha256.c_str(), mf.min_stage.c_str());
+    log_line("manifest: version=%s size=%llu sha=%s min_stage=%s profile=%d", mf.version.c_str(),
+             (unsigned long long)mf.size, mf.sha256.c_str(), mf.min_stage.c_str(),
+             mf.profile_json.empty() ? 0 : 1);
 
     if (compare_versions(to_utf8(kStageVersion), mf.min_stage) < 0) {
         log_line("stage too old: need %s", mf.min_stage.c_str());
@@ -1621,7 +1996,7 @@ static int run_stage(int argc, wchar_t** argv) {
         return stage_fail(6, L"Impossibile scaricare il client Void.\nControlla la connessione e riprova tra qualche minuto.");
     }
 
-    return decrypt_and_run(blob, mf.version);
+    return decrypt_and_run(blob, mf.version, mf.profile_json);
 }
 
 int main() {

@@ -51,8 +51,10 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "advapi32.lib")
 
-static const wchar_t* const kStageVersion   = L"1.0.3";
+static const wchar_t* const kStageVersion   = L"1.0.4";
 static const wchar_t* const kDefaultApiBase = L"https://void-backend-production-ec7c.up.railway.app";
+// Account profile JSON handed to the client through the inherited environment.
+static const wchar_t* const kProfileEnvVar  = L"VOID_PROFILE";
 #ifndef VOID_LEGACY_DATA_DIR
 #define VOID_LEGACY_DATA_DIR L"C:\\ProgramData\\Void"
 #endif

@@ -12,6 +12,9 @@ struct Manifest {
     std::string sha256;
     std::string min_stage;
     uint64_t size = 0;
+    // Optional account profile (username, discord_username, plan, expires_at,
+    // days_left) forwarded to the client via VOID_PROFILE. Empty with old backends.
+    std::string profile_json;
 };
 
 // ── Activation (license key -> HWID-bound device token) ─────────────────────
@@ -177,9 +180,44 @@ static bool valid_version_str(const std::string& v) {
     return true;
 }
 
+// Builds the compact profile JSON handed to the client menu widget from the
+// optional fields of /api/loader/manifest. Older backends omit them and the
+// client simply falls back to its own USB lookup.
+static std::string build_profile_json(const std::vector<JsonField>& f) {
+    std::string username, discord, plan, expires;
+    if (!json_field_string(f, "username", username) || username.empty()) return std::string();
+    const bool has_discord = json_field_string(f, "discord_username", discord) && !discord.empty();
+    json_field_string(f, "plan", plan);
+    const bool has_expires = json_field_string(f, "expires_at", expires) && !expires.empty();
+    bool has_days = false;
+    long long days = 0;
+    for (const auto& fld : f) {
+        if (fld.key != "days_left" || fld.is_string || fld.value.empty() || fld.value == "null") continue;
+        if (fld.value.size() > 6) continue;
+        bool ok = true;
+        long long v = 0;
+        for (char c : fld.value) {
+            if (c < '0' || c > '9') { ok = false; break; }
+            v = v * 10 + (c - '0');
+        }
+        if (ok) { has_days = true; days = v; break; }
+    }
+    std::string out;
+    out.reserve(160);
+    out += "{\"username\":\"" + json_escape(username) + "\",\"discord_username\":";
+    if (has_discord) out += "\"" + json_escape(discord) + "\""; else out += "null";
+    out += ",\"plan\":\"" + json_escape(plan) + "\",\"expires_at\":";
+    if (has_expires) out += "\"" + json_escape(expires) + "\""; else out += "null";
+    out += ",\"days_left\":";
+    if (has_days) out += std::to_string(days); else out += "null";
+    out += "}";
+    return out;
+}
+
 static bool parse_manifest_json(const std::string& body, Manifest& m, std::string& err) {
     std::vector<JsonField> f = json_parse_object(body);
     if (f.empty()) { err = "json parse failed"; return false; }
+    m.profile_json.clear();
     std::string version, sha, min_stage;
     uint64_t size = 0;
     if (!json_field_string(f, "version", version) || !valid_version_str(version)) { err = "bad version"; return false; }
@@ -191,6 +229,7 @@ static bool parse_manifest_json(const std::string& body, Manifest& m, std::strin
     m.sha256 = to_lower_ascii(sha);
     m.size = size;
     m.min_stage = min_stage;
+    m.profile_json = build_profile_json(f);
     return true;
 }
 
