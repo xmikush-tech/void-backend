@@ -3,12 +3,12 @@
 //
 //  kpayload drops this binary as C:\Windows\Temp\void_client.exe and launches
 //  it when FiveM starts. The stage:
-//    1. loads the DPAPI-protected device token from C:\ProgramData\Void
-//    2. GET /api/loader/manifest (Bearer token + X-Void-Hwid)
-//         - 401/403 => hard fail, NEVER falls back to cache
-//         - network / 5xx / 404 => falls back to the last valid cached blob
-//    3. reuses the cached blob if it matches the manifest, else downloads
-//       /api/loader/client/<version>, verifies size + SHA-256, saves cache
+//    1. finds the Void USB (label PUBLIC + EFI\Void markers) and loads the
+//       DPAPI-protected device token from EFI\Void\devices\<HWID>\device.dat
+//       (first run: native activation dialog, token saved on the USB only).
+//       Legacy C:\ProgramData\Void is removed (best effort) and never recreated.
+//    2. GET /api/loader/manifest (Bearer token + X-Void-Hwid); no local cache
+//    3. downloads /api/loader/client/<version>, verifies size + SHA-256
 //    4. decrypts vcrypt in memory, checks checksum + x64 PE header
 //    5. writes %TEMP%\void_run_<rand>.exe, launches it, waits for exit,
 //       zero-wipes and permanently deletes it
@@ -83,7 +83,10 @@ struct StagePromptResult {
 
 static std::wstring format_activation_error(const ActivationResult& ar) {
     if (ar.stage == "input") return L"Inserisci la tua license key.";
-    if (ar.stage == "save") return L"Impossibile salvare l'attivazione su questo PC.\nContatta il supporto.";
+    if (ar.stage == "save") {
+        if (ar.error == "usb") return L"Chiavetta USB Void non trovata.\nInseriscila e riprova.";
+        return L"Impossibile salvare l'attivazione sulla chiavetta USB.\nControlla che non sia bloccata in scrittura e riprova.";
+    }
     if (ar.network) return L"Impossibile contattare il server Void.\nControlla la connessione e riprova.";
     std::string e = to_lower_ascii(ar.error);
     if (e.find("invalid license") != std::string::npos)
@@ -268,7 +271,7 @@ static LRESULT CALLBACK act_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                          WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
                          22, 18, 456, 28, 0, ui->hTitleFont);
         HWND hBody = mk(0, L"STATIC",
-                        L"Inserisci la tua license key. Verrà salvata su questo PC\ne non ti verrà chiesta di nuovo.",
+                        L"Inserisci la tua license key. Verrà salvata sulla chiavetta\nVoid e non ti verrà più chiesta.",
                         WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
                         22, 52, 456, 46, 0, ui->hFont);
         HWND hLabel = mk(0, L"STATIC", L"License key",
@@ -446,7 +449,6 @@ static bool write_temp_client(const uint8_t* data, size_t size, std::wstring& ou
     std::wstring dir;
     if (n > 0 && n < MAX_PATH) dir = tmp;
     else if (path_exists(L"C:\\Windows\\Temp")) dir = L"C:\\Windows\\Temp\\";
-    else if (ensure_dir_tree(kDataDir)) dir = std::wstring(kDataDir) + L"\\";
     else { out_err = ERROR_PATH_NOT_FOUND; return false; }
     if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') dir.push_back(L'\\');
 
@@ -588,7 +590,6 @@ static int run_stage(int argc, wchar_t** argv) {
         if (wcscmp(argv[i], L"--api") == 0 && i + 1 < argc) api_arg = argv[++i];
         else if (wcscmp(argv[i], L"--no-ui") == 0) g_no_ui = true;
     }
-    rotate_log_if_needed();
     log_line("===== stage v%s start (pid %lu) =====", to_utf8(kStageVersion).c_str(),
              (unsigned long)GetCurrentProcessId());
 
@@ -610,10 +611,48 @@ static int run_stage(int argc, wchar_t** argv) {
     std::string hwid = get_hwid();
     log_line("hwid=%s", hwid.c_str());
 
+    std::wstring usb_root = find_void_usb();
     DeviceToken dt;
-    std::string terr;
-    if (!load_token(dt, terr)) {
-        log_line("token load failed: %s", terr.c_str());
+    bool have_token = false;
+    if (!usb_root.empty()) {
+        log_line("usb found: %s", to_utf8(usb_root).c_str());
+        std::string terr;
+        if (load_token(dt, terr)) {
+            have_token = true;
+        } else {
+            log_line("usb token load failed: %s", terr.c_str());
+            DeviceToken ldt;
+            std::string lerr;
+            if (load_token_from_path(join_path(kLegacyDataDir, L"device.dat"), ldt, lerr)) {
+                if (ldt.hwid == hwid) {
+                    std::string serr;
+                    if (save_token_to_usb(usb_root, ldt, serr)) {
+                        dt = ldt;
+                        have_token = true;
+                        log_line("legacy token migrated to USB");
+                    } else {
+                        log_line("legacy token migration failed: %s", serr.c_str());
+                    }
+                } else {
+                    log_line("legacy token ignored: hwid mismatch");
+                }
+                wipe_string(ldt.token);
+                wipe_string(ldt.hwid);
+                wipe_string(ldt.username);
+            } else if (lerr != "missing") {
+                log_line("legacy token not usable: %s", lerr.c_str());
+            }
+        }
+    } else {
+        log_line("usb not found");
+    }
+
+    cleanup_legacy_data_dir();
+
+    if (usb_root.empty()) {
+        return stage_fail(9, L"Chiavetta USB Void non trovata.\nInserisci la chiavetta Void e riprova.");
+    }
+    if (!have_token) {
         if (!g_no_ui) {
             log_line("showing activation dialog");
             StagePromptResult pr = prompt_license_activation(api, hwid);
@@ -696,14 +735,7 @@ static int run_stage(int argc, wchar_t** argv) {
     }
 
     if (!have_manifest) {
-        log_line("no manifest (%s), trying cached release", fail_reason.c_str());
-        std::vector<uint8_t> blob;
-        CacheState cs;
-        if (cache_load_any(blob, cs)) {
-            log_line("using cached release %s (fallback: %s)", cs.version.c_str(), fail_reason.c_str());
-            return decrypt_and_run(blob, cs.version);
-        }
-        log_line("no valid cache available");
+        log_line("no manifest (%s)", fail_reason.c_str());
         if (manifest_404) {
             return stage_fail(4, L"Nessuna versione del client Void è disponibile al momento.\nRiprova più tardi.");
         }
@@ -720,13 +752,8 @@ static int run_stage(int argc, wchar_t** argv) {
                              std::wstring(kStageVersion) + L", richiesto " + to_wide(mf.min_stage) + L")");
     }
 
-    std::vector<uint8_t> blob;
-    if (cache_load_matching(mf, blob)) {
-        log_line("cache hit for %s", mf.version.c_str());
-        return decrypt_and_run(blob, mf.version);
-    }
-
     // ── 2. download ──
+    std::vector<uint8_t> blob;
     std::string dl_path = "/api/loader/client/" + mf.version;
     bool got = false, dl_auth = false, dl_other_fatal = false;
     std::string dl_reason = "network";
@@ -791,17 +818,9 @@ static int run_stage(int argc, wchar_t** argv) {
         return stage_fail(6, L"Errore del server Void durante il download del client.\nRiprova tra qualche minuto.");
     }
     if (!got) {
-        log_line("download failed (%s), trying cached release", dl_reason.c_str());
-        CacheState cs;
-        if (cache_load_any(blob, cs)) {
-            log_line("using cached release %s (fallback: download %s)", cs.version.c_str(), dl_reason.c_str());
-            return decrypt_and_run(blob, cs.version);
-        }
+        log_line("download failed (%s)", dl_reason.c_str());
         return stage_fail(6, L"Impossibile scaricare il client Void.\nControlla la connessione e riprova tra qualche minuto.");
     }
-
-    if (cache_save(mf, blob)) log_line("cached release %s", mf.version.c_str());
-    else log_line("WARN: failed to save cache for %s", mf.version.c_str());
 
     return decrypt_and_run(blob, mf.version);
 }

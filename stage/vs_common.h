@@ -1,6 +1,6 @@
 // ============================================================================
 //  vs_common.h — shared helpers for void_stage.exe / void_activate.exe
-//  Paths, file I/O, DPAPI token store, HWID, minimal JSON, logging.
+//  Paths, file I/O, USB token store (per HWID), HWID, minimal JSON, logging.
 // ============================================================================
 #pragma once
 
@@ -51,16 +51,13 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "advapi32.lib")
 
-static const wchar_t* const kStageVersion   = L"1.0.1";
+static const wchar_t* const kStageVersion   = L"1.0.2";
 static const wchar_t* const kDefaultApiBase = L"https://void-backend-production-ec7c.up.railway.app";
-#ifndef VOID_DATA_DIR
-#define VOID_DATA_DIR L"C:\\ProgramData\\Void"
+#ifndef VOID_LEGACY_DATA_DIR
+#define VOID_LEGACY_DATA_DIR L"C:\\ProgramData\\Void"
 #endif
-static const wchar_t* const kDataDir        = VOID_DATA_DIR;
-static const wchar_t* const kTokenFile      = VOID_DATA_DIR L"\\device.dat";
-static const wchar_t* const kCacheDir       = VOID_DATA_DIR L"\\cache";
-static const wchar_t* const kCacheStateFile = VOID_DATA_DIR L"\\cache\\state.txt";
-static const wchar_t* const kStageLogFile   = VOID_DATA_DIR L"\\stage.log";
+static const wchar_t* const kLegacyDataDir  = VOID_LEGACY_DATA_DIR;
+static const wchar_t* const kUsbVolumeLabel = L"PUBLIC";
 static const size_t kMaxPayloadBytes        = 128u * 1024u * 1024u;
 static const size_t kMaxHttpBodyBytes       = 140u * 1024u * 1024u;
 
@@ -86,12 +83,27 @@ static std::wstring to_wide(const std::string& s) {
 
 // ── Paths / files ───────────────────────────────────────────────────────────
 
+static bool is_path_sep(wchar_t c) {
+    return c == L'\\' || c == L'/';
+}
+
 static std::wstring parent_dir(const std::wstring& path) {
     size_t pos = path.find_last_of(L"\\/");
     if (pos == std::wstring::npos) return std::wstring();
     if (pos == 2 && path.size() >= 3 && path[1] == L':') return path.substr(0, 3);
     if (pos == 0) return path.substr(0, 1);
     return path.substr(0, pos);
+}
+
+static std::wstring join_path(const std::wstring& base, const std::wstring& rel) {
+    if (base.empty()) return rel;
+    if (rel.empty()) return base;
+    std::wstring out = base;
+    if (!is_path_sep(out.back())) out.push_back(L'\\');
+    size_t i = 0;
+    while (i < rel.size() && is_path_sep(rel[i])) i++;
+    out.append(rel, i, std::wstring::npos);
+    return out;
 }
 
 static bool path_exists(const std::wstring& path) {
@@ -231,6 +243,11 @@ static std::string sha256_hex(const void* data, size_t len) {
 // ── HWID: first adapter MAC, same as void-bot loader main_loader.cpp ────────
 
 static std::string get_hwid() {
+#ifdef VOID_ALLOW_TEST_HWID_ENV
+    wchar_t test_hwid[64]{};
+    DWORD tn = GetEnvironmentVariableW(L"VOID_TEST_HWID", test_hwid, (DWORD)_countof(test_hwid));
+    if (tn > 0 && tn < _countof(test_hwid)) return to_utf8(std::wstring(test_hwid, tn));
+#endif
     std::vector<uint8_t> buf(16 * sizeof(IP_ADAPTER_INFO));
     ULONG sz = (ULONG)buf.size();
     DWORD rc = GetAdaptersInfo((PIP_ADAPTER_INFO)buf.data(), &sz);
@@ -270,8 +287,10 @@ static void log_line(const char* fmt, ...) {
     snprintf(ts, sizeof(ts), "%04u-%02u-%02u %02u:%02u:%02u",
              st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
     std::string line = std::string("[") + ts + "Z] " + msg + "\r\n";
-    ensure_dir_tree(kDataDir);
-    HANDLE h = CreateFileW(kStageLogFile, FILE_APPEND_DATA,
+#ifdef VOID_TEST_LOG_FILE
+    std::wstring lp = VOID_TEST_LOG_FILE;
+    ensure_dir_tree(parent_dir(lp));
+    HANDLE h = CreateFileW(lp.c_str(), FILE_APPEND_DATA,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
@@ -279,16 +298,9 @@ static void log_line(const char* fmt, ...) {
         WriteFile(h, line.data(), (DWORD)line.size(), &wr, nullptr);
         CloseHandle(h);
     }
-}
-
-static void rotate_log_if_needed() {
-    WIN32_FILE_ATTRIBUTE_DATA fad{};
-    if (GetFileAttributesExW(kStageLogFile, GetFileExInfoStandard, &fad) &&
-        fad.nFileSizeHigh == 0 && fad.nFileSizeLow > 512 * 1024) {
-        std::wstring oldp = std::wstring(kStageLogFile) + L".old";
-        DeleteFileW(oldp.c_str());
-        MoveFileExW(kStageLogFile, oldp.c_str(), MOVEFILE_REPLACE_EXISTING);
-    }
+#else
+    OutputDebugStringA(line.c_str());
+#endif
 }
 
 #ifdef VOID_ACTIVATE_TOOL
@@ -473,6 +485,128 @@ static std::string json_escape(const std::string& s) {
     return r;
 }
 
+// ── Legacy cleanup: remove C:\ProgramData\Void left by stage <= 1.0.1 ───────
+
+static bool shred_and_delete_file_once(const std::wstring& path) {
+    static const uint8_t zeros[0x10000] = {};
+    if (!path_exists(path)) return true;
+    SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE | DELETE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER li{};
+        if (GetFileSizeEx(h, &li) && li.QuadPart > 0) {
+            LONGLONG remaining = li.QuadPart;
+            while (remaining > 0) {
+                DWORD chunk = (DWORD)std::min<LONGLONG>(remaining, (LONGLONG)sizeof(zeros));
+                DWORD wr = 0;
+                if (!WriteFile(h, zeros, chunk, &wr, nullptr) || wr == 0) break;
+                remaining -= wr;
+            }
+            FlushFileBuffers(h);
+        }
+        FILE_DISPOSITION_INFO disp{};
+        disp.DeleteFile = TRUE;
+        SetFileInformationByHandle(h, FileDispositionInfo, &disp, sizeof(disp));
+        CloseHandle(h);
+    }
+    if (!path_exists(path)) return true;
+    if (DeleteFileW(path.c_str())) return true;
+    MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    return !path_exists(path);
+}
+
+static void wipe_and_delete_tree(const std::wstring& dir) {
+    DWORD attr = GetFileAttributesW(dir.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) return;
+    if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        shred_and_delete_file_once(dir);
+        return;
+    }
+    WIN32_FIND_DATAW fd{};
+    HANDLE hf = FindFirstFileW(join_path(dir, L"*").c_str(), &fd);
+    if (hf != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            std::wstring full = join_path(dir, fd.cFileName);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) wipe_and_delete_tree(full);
+            else shred_and_delete_file_once(full);
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
+    }
+    SetFileAttributesW(dir.c_str(), FILE_ATTRIBUTE_NORMAL);
+    if (!RemoveDirectoryW(dir.c_str()) && path_exists(dir)) {
+        MoveFileExW(dir.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    }
+}
+
+static bool cleanup_legacy_data_dir() {
+    if (!path_exists(kLegacyDataDir)) return false;
+    log_line("legacy data dir found: removing");
+    wipe_and_delete_tree(kLegacyDataDir);
+    bool gone = !path_exists(kLegacyDataDir);
+    log_line("legacy data dir %s", gone ? "removed" : "cleanup pending");
+    return gone;
+}
+
+// ── Void USB discovery + per-HWID device token store ────────────────────────
+//  Token path: <USB>:\EFI\Void\devices\<HWID>\device.dat
+//  Only the PUBLIC removable USB with the VoidEFI markers is used (never F:).
+
+static bool volume_has_label(const std::wstring& root, const wchar_t* want) {
+    wchar_t label[MAX_PATH + 1]{};
+    if (!GetVolumeInformationW(root.c_str(), label, (DWORD)_countof(label), nullptr, nullptr, nullptr, nullptr, 0))
+        return false;
+    return _wcsicmp(label, want) == 0;
+}
+
+static bool usb_has_void_markers(const std::wstring& root) {
+    return path_exists(join_path(root, L"EFI\\Void\\trigger.bin")) &&
+           path_exists(join_path(root, L"EFI\\Void\\payload.bin")) &&
+           path_exists(join_path(root, L"EFI\\Void\\client.bin"));
+}
+
+static std::wstring find_void_usb() {
+#ifdef VOID_TEST_USB_ROOT
+    std::wstring r = VOID_TEST_USB_ROOT;
+    DWORD attr = GetFileAttributesW(r.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) return std::wstring();
+    return r;
+#else
+    wchar_t drives[512]{};
+    DWORD n = GetLogicalDriveStringsW((DWORD)_countof(drives) - 1, drives);
+    if (n == 0 || n >= _countof(drives)) return std::wstring();
+    for (const wchar_t* p = drives; *p; p += wcslen(p) + 1) {
+        std::wstring root(p);
+        if (GetDriveTypeW(root.c_str()) != DRIVE_REMOVABLE) continue;
+        if (!volume_has_label(root, kUsbVolumeLabel)) continue;
+        if (!usb_has_void_markers(root)) continue;
+        return root;
+    }
+    return std::wstring();
+#endif
+}
+
+static std::wstring sanitize_hwid_component(const std::string& hwid) {
+    std::string r;
+    for (char c : hwid) {
+        bool ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' || c == '_';
+        r.push_back(ok ? c : '_');
+    }
+    if (r.empty()) r = "UNKNOWN";
+    if (r.size() > 64) r.resize(64);
+    return to_wide(r);
+}
+
+static std::wstring usb_token_rel_path(const std::string& hwid) {
+    return std::wstring(L"EFI\\Void\\devices\\") + sanitize_hwid_component(hwid) + L"\\device.dat";
+}
+
+static std::wstring usb_token_path(const std::wstring& usb_root, const std::string& hwid) {
+    return join_path(usb_root, usb_token_rel_path(hwid));
+}
+
 // ── Device token store: DPAPI LocalMachine + HWID entropy ───────────────────
 
 struct DeviceToken {
@@ -523,7 +657,7 @@ static std::string sanitize_line(std::string s) {
     return s;
 }
 
-static bool save_token(const DeviceToken& dt, std::string& err) {
+static bool save_token_to_usb(const std::wstring& usb_root, const DeviceToken& dt, std::string& err) {
     std::string payload = "v1\n" + sanitize_line(dt.token) + "\n" + sanitize_line(dt.hwid) + "\n" + sanitize_line(dt.username) + "\n";
     std::vector<uint8_t> blob;
     if (!dpapi_protect(payload.data(), payload.size(), dt.hwid, blob)) {
@@ -532,18 +666,30 @@ static bool save_token(const DeviceToken& dt, std::string& err) {
         return false;
     }
     secure_zero(&payload[0], payload.size());
-    if (!ensure_dir_tree(kDataDir)) { err = "cartella"; return false; }
-    if (!write_file_atomic(kTokenFile, blob.data(), blob.size())) { err = "scrittura"; return false; }
+    std::wstring path = usb_token_path(usb_root, dt.hwid);
+    if (!ensure_dir_tree(parent_dir(path))) { err = "cartella"; return false; }
+    if (!write_file_atomic(path, blob.data(), blob.size())) { err = "scrittura"; return false; }
     return true;
 }
 
-static bool load_token(DeviceToken& out, std::string& err) {
-    if (!path_exists(kTokenFile)) { err = "missing"; return false; }
+static bool save_token(const DeviceToken& dt, std::string& err) {
+    std::wstring usb_root = find_void_usb();
+    if (usb_root.empty()) { err = "usb"; return false; }
+    if (!save_token_to_usb(usb_root, dt, err)) return false;
+    cleanup_legacy_data_dir();
+    return true;
+}
+
+static bool load_token_from_path(const std::wstring& path, DeviceToken& out, std::string& err) {
+    if (!path_exists(path)) { err = "missing"; return false; }
     std::vector<uint8_t> raw;
-    if (!read_file_bytes(kTokenFile, raw, 64 * 1024) || raw.empty()) { err = "lettura"; return false; }
+    if (!read_file_bytes(path, raw, 64 * 1024) || raw.empty()) { err = "lettura"; return false; }
     std::string hwid = get_hwid();
     std::vector<uint8_t> plain;
-    if (!dpapi_unprotect(raw.data(), raw.size(), hwid, plain)) { err = "dpapi"; return false; }
+    bool unprot = dpapi_unprotect(raw.data(), raw.size(), hwid, plain);
+    if (!raw.empty()) secure_zero(raw.data(), raw.size());
+    raw.clear();
+    if (!unprot) { err = "dpapi"; return false; }
     std::string s((const char*)plain.data(), plain.size());
     secure_zero(plain.data(), plain.size());
     std::vector<std::string> lines;
@@ -562,4 +708,10 @@ static bool load_token(DeviceToken& out, std::string& err) {
     out.hwid = lines[2];
     out.username = lines[3];
     return true;
+}
+
+static bool load_token(DeviceToken& out, std::string& err) {
+    std::wstring usb_root = find_void_usb();
+    if (usb_root.empty()) { err = "usb"; return false; }
+    return load_token_from_path(usb_token_path(usb_root, get_hwid()), out, err);
 }

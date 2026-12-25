@@ -3,8 +3,9 @@
 //
 //  Customer runs this once (license key or username/password). It logs in via
 //  /api/loader/auth, trades the session token for a 365d HWID-bound device
-//  token via /api/loader/device-token and stores it DPAPI-protected in
-//  C:\ProgramData\Void\device.dat where void_stage.exe picks it up.
+//  token via /api/loader/device-token and stores it DPAPI-protected on the
+//  Void USB at EFI\Void\devices\<HWID>\device.dat where void_stage.exe picks
+//  it up. Nothing is stored on the PC (legacy C:\ProgramData\Void is removed).
 //
 //  Usage:
 //    void_activate.exe --license <LICENSE_KEY> [--api <url>]
@@ -96,8 +97,13 @@ static int activate_flow(const ApiUrl& api, const std::string& hwid, const std::
         if (ar.stage == "login") print_activation_error("login", ar);
         else if (ar.stage == "device") print_activation_error("device-token", ar);
         else if (ar.stage == "save") {
-            con_err("[!] Impossibile salvare il token in C:\\ProgramData\\Void (%s).\n", ar.error.c_str());
-            con_err("    Esegui void_activate.exe come amministratore e riprova.\n");
+            if (ar.error == "usb") {
+                con_err("[!] Chiavetta USB Void non trovata.\n");
+                con_err("    Inserisci la chiavetta Void (etichetta PUBLIC) e riprova.\n");
+            } else {
+                con_err("[!] Impossibile salvare il token sulla chiavetta USB (%s).\n", ar.error.c_str());
+                con_err("    Controlla che la chiavetta non sia bloccata in scrittura e riprova.\n");
+            }
         } else {
             con_err("[!] %s\n", ar.error.c_str());
         }
@@ -107,7 +113,7 @@ static int activate_flow(const ApiUrl& api, const std::string& hwid, const std::
     con_out("[OK] Attivazione completata.\n");
     con_out("     Utente: %s%s%s\n", ar.dt.username.c_str(), ar.plan.empty() ? "" : "  |  Piano: ", ar.plan.c_str());
     con_out("     HWID:   %s\n", hwid.c_str());
-    con_out("     Token salvato in C:\\ProgramData\\Void\\device.dat\n");
+    con_out("     Token salvato sulla chiavetta USB: %s\n", to_utf8(usb_token_rel_path(hwid)).c_str());
     print_latest_release(api, ar.dt, hwid);
     con_out("\nOra avvia FiveM: il client Void si avvia e si aggiorna da solo.\n");
     wipe_string(ar.dt.token);
@@ -120,7 +126,8 @@ static int status_flow(const ApiUrl& api, const std::string& hwid) {
     DeviceToken dt;
     std::string terr;
     if (!load_token(dt, terr)) {
-        if (terr == "missing") con_out("Token: non attivato (device.dat non trovato)\n");
+        if (terr == "missing") con_out("Token: non attivato (device.dat non trovato sulla chiavetta USB)\n");
+        else if (terr == "usb") con_out("Token: chiavetta USB Void non trovata\n");
         else con_out("Token: non valido (%s) - riattiva con void_activate.exe\n", terr.c_str());
         return 0;
     }
@@ -181,6 +188,7 @@ static int run_activate(int argc, wchar_t** argv) {
         return 2;
     }
 
+    cleanup_legacy_data_dir();
     if (opt_status) return status_flow(api, hwid);
 
     if (!has_license && !has_user) {
@@ -202,8 +210,6 @@ static int run_activate(int argc, wchar_t** argv) {
             has_pass = true;
         }
     }
-
-    rotate_log_if_needed();
 
     if (has_license) {
         std::string lic = to_utf8(trim_ws_w(w_license));
